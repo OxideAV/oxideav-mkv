@@ -497,3 +497,26 @@ fn the_index_is_in_time_order_when_the_key_frames_were_not_written_so() {
         assert_eq!(tracks, want, "CuePoint {}", c.time);
     }
 }
+
+#[test]
+fn a_long_run_of_unstamped_audio_keeps_its_clock() {
+    // More audio packets between two video frames than the muxer holds
+    // back, none with a timestamp: the oldest are written while newer
+    // ones are still being counted.
+    let streams = [stream(0, video("vp9")), stream(1, audio("opus"))];
+    let mut packets = vec![packet(0, 0, Some(40), true, vec![1; 40])];
+    for i in 0..300 {
+        let mut p = packet(1, 0, Some(20), false, vec![0xF8, i as u8]);
+        p.pts = None;
+        packets.push(p);
+    }
+    packets.push(packet(0, 6000, Some(40), false, vec![2; 40]));
+    let bytes = mux(false, &streams, &packets, |_| {});
+    let mut dmx = open(bytes);
+    let audio: Vec<i64> = drain(&mut dmx)
+        .iter()
+        .filter(|p| p.stream_index == 1)
+        .map(|p| p.pts.unwrap())
+        .collect();
+    assert_eq!(audio, (0..300).map(|i| i * 20).collect::<Vec<i64>>());
+}

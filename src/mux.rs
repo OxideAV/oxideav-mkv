@@ -8136,7 +8136,13 @@ impl MkvMuxer {
         let rest = self.held_audio.split_off(count.min(self.held_audio.len()));
         let ready = std::mem::replace(&mut self.held_audio, rest);
         for h in &ready {
+            // The track's running clock already counts every held
+            // packet (`hold_audio`); writing an earlier one must not
+            // set it back.
+            let i = h.packet.stream_index as usize;
+            let clock = self.stream_pts[i];
             self.write_block(&h.packet, h.group.as_ref())?;
+            self.stream_pts[i] = clock;
         }
         Ok(())
     }

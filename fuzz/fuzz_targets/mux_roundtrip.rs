@@ -118,7 +118,9 @@ fn plan(data: &[u8]) -> Option<Plan> {
         let len = 1 + ((rec[2] as usize) << 2 | (rec[3] as usize & 3)) % 700;
         let mut p = Packet::new(stream, tb, vec![(i as u8).wrapping_mul(13) ^ rec[3]; len]);
         p.pts = Some(clock);
-        p.flags.keyframe = kinds[stream as usize] != 0 || rec[0] & 0x80 != 0;
+        // Audio and subtitle packets arrive flagged or not; they are
+        // key frames either way (RFC 9559 §10).
+        p.flags.keyframe = rec[0] & 0x80 != 0;
         packets.push(p);
     }
     Some(Plan {
@@ -211,7 +213,8 @@ fn check_read_back(plan: &Plan, got: &[Packet], what: &str) {
             assert!(w.data == h.data, "{what}: stream {stream} packet {i} bytes");
             assert_eq!(w.pts, h.pts, "{what}: stream {stream} packet {i} pts");
             assert_eq!(
-                w.flags.keyframe, h.flags.keyframe,
+                w.flags.keyframe || plan.kinds[stream as usize] != 0,
+                h.flags.keyframe,
                 "{what}: stream {stream} packet {i} key flag"
             );
         }
@@ -258,7 +261,9 @@ fuzz_target!(|data: &[u8]| {
         let keys: Vec<&Packet> = plan
             .packets
             .iter()
-            .filter(|p| p.stream_index == stream && p.flags.keyframe)
+            .filter(|p| {
+                p.stream_index == stream && (p.flags.keyframe || plan.kinds[stream as usize] != 0)
+            })
             .collect();
         if keys.is_empty() {
             continue;

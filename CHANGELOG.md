@@ -53,6 +53,13 @@ Files this crate writes, as strict players read them:
   with the matching `DefaultDuration`, unless `set_track_timing` gave
   one.
 
+### Added
+
+- `tests/mux_roundtrip_property.rs`: the oracles of the `mux_roundtrip`
+  fuzz target on 1500 generated schedules (every layout, lacing mode
+  and Cluster budget; audio and subtitle packets with and without the
+  key flag), so they run on every CI leg.
+
 ### Performance
 
 Measured on 2 GiB synthetic files (`examples/large_file.rs`; table in
