@@ -74,6 +74,19 @@ const AUDIO_CUE_SPACING_MS: i64 = 500;
 /// [`MkvMuxer::with_key_frame_clusters`]).
 const MAX_HELD_AUDIO: usize = 64;
 
+/// Codec facts of one stream that the per-packet path branches on.
+#[derive(Clone, Copy)]
+struct StreamKind {
+    /// `A_AAC`: an ADTS header is removed from each packet.
+    aac: bool,
+    /// Opus: a packet without a duration gets the one its TOC implies.
+    opus: bool,
+    /// `V_PRORES`: the frame head is not stored.
+    prores: bool,
+    /// [`codec_id::every_frame_is_random_access`].
+    every_frame_rap: bool,
+}
+
 /// An audio packet waiting in [`MkvMuxer::with_key_frame_clusters`]'s
 /// queue, with the `BlockGroup` children it is to be written with and
 /// the time its Block ends (ms on the Segment timeline).
@@ -646,6 +659,9 @@ pub struct MkvMuxer {
     /// by [`codec_id::plan_track_codec`] (a stream with no registered
     /// CodecID is refused there, before anything is written).
     track_codecs: Vec<codec_id::TrackCodec>,
+    /// What the per-packet path needs to know about each stream's
+    /// codec, worked out once.
+    stream_kinds: Vec<StreamKind>,
     /// Per-stream MKV track numbers (1-indexed).
     track_numbers: Vec<u64>,
     /// Per-stream running pts, in the stream's own time base. Used to
@@ -3423,10 +3439,27 @@ impl MkvMuxer {
             .collect::<Result<Vec<_>>>()?;
         let stream_track_numbers: Vec<u64> = (0..streams.len() as u64).map(|i| i + 1).collect();
         let n = streams.len();
+        let stream_kinds = streams
+            .iter()
+            .zip(&track_codecs)
+            .map(|(s, codec)| {
+                let id = s.params.codec_id.as_str();
+                StreamKind {
+                    aac: id == "aac",
+                    opus: id == "opus",
+                    prores: codec.codec_id() == "V_PRORES",
+                    every_frame_rap: codec_id::every_frame_is_random_access(
+                        s.params.media_type,
+                        id,
+                    ),
+                }
+            })
+            .collect();
         Ok(MkvMuxer {
             output: Box::new(crate::bufio::BufOutput::new(output)),
             streams: streams.to_vec(),
             track_codecs,
+            stream_kinds,
             track_numbers: stream_track_numbers,
             stream_pts: vec![0i64; n],
             codec_delay_ms: vec![0i64; n],
@@ -8056,7 +8089,7 @@ impl MkvMuxer {
     /// samples, converted).
     fn packet_duration(&self, stream_idx: usize, packet: &Packet) -> Option<i64> {
         packet.duration.or_else(|| {
-            if self.streams[stream_idx].params.codec_id.as_str() != "opus" {
+            if !self.stream_kinds[stream_idx].opus {
                 return None;
             }
             let samples = opus_packet_duration_samples(&packet.data)? as i128;
@@ -8130,7 +8163,7 @@ impl MkvMuxer {
         // `A_AAC`: a frame is one bare access unit (the configuration is
         // in CodecPrivate) — drop an ADTS transport header if present.
         let stripped;
-        let packet = if self.streams[stream_idx].params.codec_id.as_str() == "aac" {
+        let packet = if self.stream_kinds[stream_idx].aac {
             match crate::aac::strip_adts(&packet.data)? {
                 std::borrow::Cow::Borrowed(au) if au.len() != packet.data.len() => {
                     let mut p = packet.clone();
@@ -8140,7 +8173,7 @@ impl MkvMuxer {
                 }
                 _ => packet,
             }
-        } else if self.track_codecs[stream_idx].codec_id() == "V_PRORES" {
+        } else if self.stream_kinds[stream_idx].prores {
             // `V_PRORES`: the Block starts at `frame_header()`; the
             // `frame_size` / `frame_identifier` head is not stored.
             let body = codec_id::prores_block_from_frame(&packet.data);
@@ -8165,11 +8198,7 @@ impl MkvMuxer {
         // whose every frame decodes on its own, the Block is a key frame
         // whatever the packet's flag says — encoders of such codecs
         // often leave it clear.
-        let key = packet.flags.keyframe
-            || codec_id::every_frame_is_random_access(
-                media_type,
-                self.streams[stream_idx].params.codec_id.as_str(),
-            );
+        let key = packet.flags.keyframe || self.stream_kinds[stream_idx].every_frame_rap;
 
         // Effective per-packet pts. If the source set one, use it; otherwise
         // derive from accumulated stream_pts and codec-specific durations.
@@ -8375,11 +8404,7 @@ impl MkvMuxer {
             // most recently written Block on the same track (`0` when none
             // exists — "cannot be decoded on its own, but the necessary
             // reference Block(s) is unknown"), and a keyframe writes none.
-            let every_frame_rap = codec_id::every_frame_is_random_access(
-                media_type,
-                self.streams[stream_idx].params.codec_id.as_str(),
-            );
-            let reference_blocks: Vec<i64> = if every_frame_rap {
+            let reference_blocks: Vec<i64> = if self.stream_kinds[stream_idx].every_frame_rap {
                 // §10: a RAP's BlockGroup "MUST NOT contain a
                 // ReferenceBlock" — also when the caller hands one over
                 // (a list copied from a file that had it wrong).
@@ -8832,26 +8857,35 @@ impl MkvMuxer {
         if self.cues.is_empty() {
             return None;
         }
-        // Group cues by time, combining the per-track entries of a
-        // single cluster into one CuePoint. Per the EBML spec
-        // (matroska CuePoint definition) multiple CueTrackPositions
-        // may appear under one CuePoint at a given CueTime; this
-        // grouping produces the more compact form that common
-        // matroska demuxers (validated by black-box round-trip
-        // against mkvalidator + black-box file equivalence with
-        // streams emitted by widely-deployed muxers) consume
-        // without quirks.
-        let mut by_time: std::collections::BTreeMap<u64, Vec<CueRecord>> =
-            std::collections::BTreeMap::new();
-        for c in &self.cues {
-            by_time.entry(c.time_ms).or_default().push(*c);
-        }
-        let mut body = Vec::new();
-        for (time, entries) in by_time {
-            let mut cp = Vec::new();
+        // Entries in time order (stable: the entries of one timestamp
+        // keep the order they were recorded in), the entries that share
+        // a timestamp under one CuePoint (§5.1.5.1: a CuePoint holds one
+        // CueTime and one CueTrackPositions per track). The records are
+        // nearly always in order already; only then is nothing copied.
+        let sorted_copy;
+        let cues: &[CueRecord] = if self.cues.windows(2).all(|w| w[0].time_ms <= w[1].time_ms) {
+            &self.cues
+        } else {
+            let mut copy = self.cues.clone();
+            copy.sort_by_key(|c| c.time_ms);
+            sorted_copy = copy;
+            &sorted_copy
+        };
+        // The element is assembled in place: room for the widest head
+        // (ID, 8-octet size, CRC-32 child) is left in front and what is
+        // not needed of it is removed at the end.
+        const HEAD_ROOM: usize = 4 + 8 + CRC32_CHILD_LEN;
+        let mut out = Vec::with_capacity(HEAD_ROOM + cues.len() * 24);
+        out.resize(HEAD_ROOM, 0);
+        let (mut cp, mut ctp) = (Vec::new(), Vec::new());
+        let mut at = 0;
+        while at < cues.len() {
+            let time = cues[at].time_ms;
+            let run = cues[at..].iter().take_while(|c| c.time_ms == time).count();
+            cp.clear();
             write_uint_element(&mut cp, ids::CUE_TIME, time);
-            for e in entries {
-                let mut ctp = Vec::new();
+            for e in &cues[at..at + run] {
+                ctp.clear();
                 write_uint_element(&mut ctp, ids::CUE_TRACK, e.track);
                 write_uint_element(&mut ctp, ids::CUE_CLUSTER_POSITION, e.cluster_offset);
                 // `CueRelativePosition` (RFC 9559 §5.1.5.1.2.3) is a
@@ -8886,20 +8920,29 @@ impl MkvMuxer {
                 write_uint_element(&mut ctp, ids::CUE_BLOCK_NUMBER, e.block_number);
                 write_master_element(&mut cp, ids::CUE_TRACK_POSITIONS, &ctp);
             }
-            write_master_element(&mut body, ids::CUE_POINT, &cp);
+            write_master_element(&mut out, ids::CUE_POINT, &cp);
+            at += run;
         }
-        let mut out = Vec::with_capacity(body.len() + 8 + CRC32_CHILD_LEN);
-        out.extend_from_slice(&write_element_id(ids::CUES));
+        let body_len = out.len() - HEAD_ROOM;
+        let mut head = write_element_id(ids::CUES);
         if self.webm_strict {
             // The guidelines list CRC-32 as unsupported.
-            out.extend_from_slice(&write_vint(body.len() as u64, size_vint_min_width));
-            out.extend_from_slice(&body);
+            head.extend_from_slice(&write_vint(body_len as u64, size_vint_min_width));
         } else {
-            let crc = build_crc32_child(&body);
-            let inner_len = CRC32_CHILD_LEN + body.len();
-            out.extend_from_slice(&write_vint(inner_len as u64, size_vint_min_width));
-            out.extend_from_slice(&crc);
-            out.extend_from_slice(&body);
+            let crc = build_crc32_child(&out[HEAD_ROOM..]);
+            let inner_len = CRC32_CHILD_LEN + body_len;
+            head.extend_from_slice(&write_vint(inner_len as u64, size_vint_min_width));
+            head.extend_from_slice(&crc);
+        }
+        // `size_vint_min_width` may ask for more than the room left in
+        // front (it never does for the widths this muxer uses).
+        if head.len() <= HEAD_ROOM {
+            let start = HEAD_ROOM - head.len();
+            out[start..HEAD_ROOM].copy_from_slice(&head);
+            out.drain(..start);
+        } else {
+            head.extend_from_slice(&out[HEAD_ROOM..]);
+            out = head;
         }
         Some(out)
     }

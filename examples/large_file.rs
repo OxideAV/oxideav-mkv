@@ -1,7 +1,7 @@
 //! Dev helper: time this crate on a large synthetic file
 //! (`cargo run --release --example large_file <phase> <path> <shape> <GiB>`).
 //!
-//! Phases: `mux` (write the file), `open` (open it 20 times), `demux`
+//! Phases: `mux` (write the file), `open` (open it `[times]`, 20 by default), `demux`
 //! (read every packet), `seek` (2000 seeks, each followed by one
 //! packet). Shapes: `audio` — one audio track, a 120-byte packet every
 //! 20 ms, none flagged as a key frame; `av` — 30 fps video (24 KiB
@@ -111,14 +111,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             mux(path, shape, (gib * 1073741824.0) as u64)?;
         }
         "open" => {
+            let times: u32 = rest.first().map(|s| s.parse()).transpose()?.unwrap_or(20);
             let start = Instant::now();
             let mut cues = 0;
-            for _ in 0..20 {
+            for _ in 0..times {
                 cues = open(path)?.cue_points().len();
             }
             println!(
-                "open: {:.3} ms each, {cues} CuePoints",
-                start.elapsed().as_secs_f64() * 50.0
+                "open: {:.3} ms each ({times} times), {cues} CuePoints",
+                start.elapsed().as_secs_f64() * 1000.0 / times as f64
             );
         }
         "demux" => {

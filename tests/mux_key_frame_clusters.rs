@@ -469,3 +469,31 @@ fn a_stated_frame_rate_becomes_the_default_duration() {
     let rate = dmx.streams()[0].params.frame_rate.unwrap();
     assert!((rate.num as f64 / rate.den as f64 - 29.97).abs() < 0.001);
 }
+
+#[test]
+fn the_index_is_in_time_order_when_the_key_frames_were_not_written_so() {
+    // Two video tracks, the second written half a second behind the
+    // first: the records are collected out of order and stored sorted
+    // (RFC 9559 §22.1: "CuePoint elements SHOULD be numerically sorted
+    // in storage order by the value of the CueTime element"), the
+    // entries of one timestamp under one CuePoint.
+    let streams = [stream(0, video("vp9")), stream(1, video("vp8"))];
+    let mut packets = Vec::new();
+    for n in 0..20i64 {
+        packets.push(packet(0, 1000 + n * 500, Some(500), true, vec![1; 30]));
+        packets.push(packet(1, n * 500, Some(500), true, vec![2; 30]));
+    }
+    let bytes = mux(false, &streams, &packets, |_| {});
+    let dmx = open(bytes);
+    let times: Vec<u64> = dmx.cue_points().iter().map(|c| c.time).collect();
+    assert_eq!(times, (0..22).map(|n| n * 500).collect::<Vec<u64>>());
+    for c in dmx.cue_points() {
+        let tracks: Vec<u64> = c.track_positions.iter().map(|p| p.track).collect();
+        let want: Vec<u64> = match c.time {
+            0 | 500 => vec![2],
+            10_000 | 10_500 => vec![1],
+            _ => vec![1, 2],
+        };
+        assert_eq!(tracks, want, "CuePoint {}", c.time);
+    }
+}

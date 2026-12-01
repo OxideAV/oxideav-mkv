@@ -2183,6 +2183,40 @@ file-mode and WebM copies and exit cleanly.
 `tests/interop_pins.rs` pins each defect the matrix found on small
 files built in the test, without the tools.
 
+**Strict players, r497.** A second matrix asks what a browser needs.
+20 sources from the black-box encoder (VP9 / VP8 / AV1 with Opus or
+Vorbis, Opus alone at 2.5 / 20 / 60 ms frames, 5.1 Opus, two audio
+tracks, 29.97 fps, 0.5 s to 10 minutes; H.264 with AAC or AC-3, FLAC,
+MP2) are copied through this crate in seven writer modes (file, index
+at the front, live, a Cluster every 100 ms, a Cluster every 2000
+bytes, laced audio, trait-only copy), as Matroska and — for WebM
+sources — as WebM, each with the key-frame flag of every audio packet
+left as read and cleared: 504 files. Each is read by `ffprobe` (packets
+and stream parameters equal to the source's, no warnings), decoded by
+`ffmpeg` from the start and from three seek points (no warnings), and
+every WebM-source file (420) is played in headless Chrome 158 from a
+local page: metadata, playback, five seeks (50 %, 90 %, 10 %, 99 %, 0)
+with playback resuming after each. Then the layout of each file is
+checked directly:
+
+| layout finding | files before | after |
+|---|---|---|
+| audio Block stored as a non-key frame | 238 | 0 |
+| video key frame in the middle of a Cluster, after dependent frames | 236 | 0 |
+| Cluster timestamps going backwards | 200 | 0 |
+| a Cluster of one Block in mid-file | 130 | 0 |
+| WebM `Cues` listing audio next to video | 120 | 0 |
+| any of the above | 408 of 504 | 0 |
+
+The readers themselves were lenient: before the fixes 497 of the 504
+files already passed all three (the seven failures were the AAC copies,
+whose cleared key flags the reader reports as stored), and Chrome 158
+played every file, including those with unflagged Opus — the reported
+refusal of such a file ("demuxer seek failed", Chrome 157) did not
+reproduce here. After: 504 of 504.
+`tests/random_access_tracks.rs` and `tests/mux_key_frame_clusters.rs`
+pin the layout rules without the tools.
+
 What the matrix found is listed under `[Unreleased]` in the changelog.
 Not covered, because the local tools produce none: Theora (no encoder
 in this build), bitmap subtitles (PGS, VobSub, DVB), laced Blocks and
@@ -2650,6 +2684,48 @@ Clusters and the measured `Duration` cost one 8-byte patch per Cluster
 and two at the end. Peak memory for a full copy of a 194 MiB file
 (`examples/remux`): 7.1 MiB resident, 4.3 MiB for the live-layout
 source.
+
+### Large files, measured (r497)
+
+`examples/large_file.rs` writes and reads back a synthetic file, one
+phase per run so `/usr/bin/time -l` gives each phase's peak memory.
+Two 2 GiB shapes: **audio** — one track, 17.9 million 120-byte packets
+(99 hours at 20 ms), none flagged as a key frame, 716 000 CuePoints —
+and **A/V** — 24 KiB video frames at 30 fps with a key frame every 2 s
+plus the same audio, 231 000 packets. Same machine as above (aarch64
+macOS, SSD, shared with other builds); before = 0.0.12 + r494.
+
+| | before | after | |
+|---|--------|-------|---|
+| mux, audio | 2.35 s, 7.6 M packets/s | 1.67 s, 10.7 M packets/s | 1.4× |
+| mux, audio, peak memory | 312 MiB | 63 MiB | 5× less |
+| demux, audio | 1.39–1.48 s, 12.5 M packets/s | 1.16 s, 15.4 M packets/s | 1.2× |
+| open, audio (716 000 CuePoints) | 143 ms | 109 ms | |
+| open + demux, audio, peak memory | 515 MiB | 240 MiB | 2.1× less |
+| seek + first packet, audio | 3032 µs | 6.7 µs | 450× |
+| seek + first packet, A/V | 15 118 µs | 47 µs | 320× |
+| mux, A/V | 0.46–0.60 s | 0.49–0.61 s | |
+| demux, A/V | 0.23–0.30 s | 0.22–0.25 s | |
+| A/V, peak memory (mux / demux) | 5.3 / 7.3 MiB | 2.8 / 5.0 MiB | |
+
+What was wrong:
+
+- **Seeks walked the file when the audio had no key frame.** A file
+  whose audio Blocks were stored without the `KEY` bit (what this muxer
+  wrote for unflagged packets) gave a seek on the audio track nothing
+  to land on: each one searched Cluster after Cluster for a key frame.
+  Audio Blocks are key frames now, on both sides.
+- **The muxer's index was assembled through a map of small lists**: one
+  heap list per timestamp, two temporary buffers per entry, and the
+  finished element copied once more — 400 bytes of memory per CuePoint
+  at the peak. The records are written out in order through two reused
+  buffers into the one buffer that goes to the file (about 90 bytes per
+  CuePoint, of which 56 are the record). The bytes are the same.
+- **The demuxer kept room for four `CueTrackPositions` per CuePoint**
+  (the first push of a growing list) where nearly every CuePoint has
+  one: 416 bytes instead of 104.
+- Per packet, the muxer compared the stream's codec name against three
+  strings; the answers are worked out once per stream.
 
 ## Bounds on hostile input
 

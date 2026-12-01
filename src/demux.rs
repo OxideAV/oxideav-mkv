@@ -539,7 +539,8 @@ fn open_typed_impl(
     // caller with cheap local I/O that wants the index anyway can opt in
     // through `MkvDemuxer::scan_for_cues`.
 
-    // Sort cues by (track, time) for stable lookup.
+    // Sort cues by (track, time) for stable lookup. The lists live as
+    // long as the demuxer: give back what their growth over-allocated.
     cues.sort_by(|a, b| a.track.cmp(&b.track).then(a.time.cmp(&b.time)));
 
     if tracks.is_empty() {
@@ -8466,6 +8467,10 @@ fn parse_cue_track_positions(
             block_number,
         });
     }
+    // One entry per CuePoint is the common case: no room for four.
+    if typed.capacity() == 0 {
+        typed.reserve_exact(1);
+    }
     typed.push(tp);
     Ok(())
 }
@@ -8541,6 +8546,10 @@ fn follow_seek_target(
     let crc = validate_top_level_crc(r, e.id, body_start, end)?;
     match e.id {
         ids::CUES => {
+            // Parsed into lists of their own and then moved: the lists
+            // the demuxer keeps are allocated once, at their final
+            // size (growing them in place left a process that opens
+            // many large files with several times the memory).
             let mut tmp_cues = Vec::new();
             let mut tmp_points = Vec::new();
             parse_cues(r, end, &mut tmp_cues, &mut tmp_points)?;
@@ -13353,6 +13362,8 @@ impl MkvDemuxer {
             return Ok(false);
         }
         cues.sort_by(|a, b| a.track.cmp(&b.track).then(a.time.cmp(&b.time)));
+        cues.shrink_to_fit();
+        points.shrink_to_fit();
         self.cues = cues;
         self.cue_points = points;
         Ok(true)

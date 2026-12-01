@@ -53,6 +53,26 @@ Files this crate writes, as strict players read them:
   with the matching `DefaultDuration`, unless `set_track_timing` gave
   one.
 
+### Performance
+
+Measured on 2 GiB synthetic files (`examples/large_file.rs`; table in
+the README):
+
+- Writing the `Cues` no longer builds a map of per-timestamp lists and
+  two buffers per entry: peak memory for a file with 716 000 CuePoints
+  312 → 63 MiB, the mux of 17.9 million small audio packets 2.35 →
+  1.67 s. Output bytes unchanged.
+- The demuxer's `CuePoint`s hold room for the one `CueTrackPositions`
+  they have instead of four: opening and reading that file peaks at
+  240 MiB instead of 515.
+- A seek on an audio track whose Blocks were stored without the key
+  flag searched the file for one: 3032 → 6.7 µs per seek on the audio
+  file, 15 118 → 47 µs on a 2 GiB A/V file.
+- The per-packet codec-name comparisons of the muxer are done once per
+  stream.
+
+### Fixed
+
 Found by reading files a black-box muxer wrote (the foreign-file matrix):
 
 - Native PCM tracks read under the wrong codec id: `A_PCM/INT/LIT`
