@@ -11,11 +11,13 @@
 //! `--unflagged` (clear the key-frame flag of every audio and subtitle
 //! packet before writing, as an encoder that never sets it would),
 //! `--no-pts` (drop every packet timestamp: the muxer counts durations
-//! from zero, as it does for an encoder that stamps nothing).
+//! from zero, as it does for an encoder that stamps nothing),
+//! `--placement common|guideline|off` (where key frames start Clusters:
+//! `KeyFramePlacement`).
 
 use oxideav_core::{Demuxer, Error, MediaType, Muxer, NullCodecResolver, ReadSeek, StreamInfo};
 use oxideav_mkv::demux::open_typed;
-use oxideav_mkv::mux::{LacingMode, MkvMuxer};
+use oxideav_mkv::mux::{KeyFramePlacement, LacingMode, MkvMuxer};
 
 fn run() -> Result<u64, Box<dyn std::error::Error>> {
     let mut paths = Vec::new();
@@ -23,6 +25,7 @@ fn run() -> Result<u64, Box<dyn std::error::Error>> {
         (false, false, false, false, false);
     let (mut unflagged, mut no_pts) = (false, false);
     let (mut front_cues, mut cluster_ms, mut cluster_bytes) = (None, None, None);
+    let mut placement = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut number = |what: &str| -> Result<u64, Box<dyn std::error::Error>> {
@@ -39,6 +42,14 @@ fn run() -> Result<u64, Box<dyn std::error::Error>> {
             "--as-written" => as_written = true,
             "--unflagged" => unflagged = true,
             "--no-pts" => no_pts = true,
+            "--placement" => {
+                placement = Some(match args.next().as_deref() {
+                    Some("common") => KeyFramePlacement::Common,
+                    Some("guideline") => KeyFramePlacement::Guideline,
+                    Some("off") => KeyFramePlacement::Off,
+                    _ => return Err("--placement needs common, guideline or off".into()),
+                })
+            }
             "--front-cues" => front_cues = Some(number("--front-cues")?),
             "--cluster-ms" => cluster_ms = Some(number("--cluster-ms")?),
             "--cluster-bytes" => cluster_bytes = Some(number("--cluster-bytes")?),
@@ -49,7 +60,7 @@ fn run() -> Result<u64, Box<dyn std::error::Error>> {
         return Err(
             "usage: remux <in> <out> [--webm] [--live] [--front-cues N] \
                     [--cluster-ms N] [--cluster-bytes N] [--lace] [--plain] [--as-written] \
-                    [--unflagged] [--no-pts]"
+                    [--unflagged] [--no-pts] [--placement common|guideline|off]"
                 .into(),
         );
     };
@@ -67,13 +78,17 @@ fn run() -> Result<u64, Box<dyn std::error::Error>> {
     if live {
         mux.with_live_streaming()?;
     }
+    if let Some(p) = placement {
+        mux.with_key_frame_placement(p)?;
+    }
     if let Some(bytes) = front_cues {
         mux.with_front_cues(bytes as u32)?;
     }
     if cluster_ms.is_some() || cluster_bytes.is_some() {
+        let (ms, bytes) = mux.cluster_limits();
         mux.with_cluster_limits(
-            cluster_ms.unwrap_or(5000) as u32,
-            cluster_bytes.unwrap_or(5 * 1024 * 1024),
+            cluster_ms.map_or(ms, |v| v as u32),
+            cluster_bytes.unwrap_or(bytes),
         )?;
     }
     if lace {

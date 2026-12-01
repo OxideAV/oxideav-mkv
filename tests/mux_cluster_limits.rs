@@ -18,7 +18,7 @@ use oxideav_core::{
     CodecId, CodecParameters, Demuxer, Error, Muxer, Packet, ReadSeek, SampleFormat, StreamInfo,
     TimeBase, WriteSeek,
 };
-use oxideav_mkv::mux::MkvMuxer;
+use oxideav_mkv::mux::{KeyFramePlacement, MkvMuxer};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -53,6 +53,15 @@ fn packet(pts_ms: i64, payload_len: usize) -> Packet {
 
 /// Mux `packets`, return the file bytes.
 fn mux(tag: &str, limits: Option<(u32, u64)>, packets: &[Packet]) -> Vec<u8> {
+    mux_placed(tag, limits, packets, KeyFramePlacement::Common)
+}
+
+fn mux_placed(
+    tag: &str,
+    limits: Option<(u32, u64)>,
+    packets: &[Packet],
+    placement: KeyFramePlacement,
+) -> Vec<u8> {
     let streams = vec![pcm_stream()];
     let tmp = tmp_path(tag);
     {
@@ -65,6 +74,7 @@ fn mux(tag: &str, limits: Option<(u32, u64)>, packets: &[Packet]) -> Vec<u8> {
         } else {
             assert_eq!(mx.cluster_limits(), (5_000, 5_000_000));
         }
+        mx.with_key_frame_placement(placement).expect("placement");
         mx.write_header().expect("header");
         for p in packets {
             mx.write_packet(p).expect("packet");
@@ -115,16 +125,22 @@ fn configured_byte_budget_rotates() {
 
 #[test]
 fn configured_duration_budget_rotates() {
-    // 100 ms budget, packets every 40 ms → rotation roughly every 3-4
-    // blocks (the budget check is `delta > max_ms`).
+    // 100 ms budget, packets every 40 ms. Every packet written as it
+    // arrives: a new Cluster with the first Block more than 100 ms
+    // after the Cluster's Timestamp (0 40 80 | 120 160 200 | ...).
     let packets: Vec<Packet> = (0..24).map(|i| packet(i * 40, 64)).collect();
-    let bytes = mux("100ms", Some((100, 5_000_000)), &packets);
-    let (clusters, got) = cluster_and_packet_counts(bytes);
-    assert_eq!(got, 24);
-    assert!(
-        (6..=8).contains(&clusters),
-        "24 x 40 ms at a 100 ms budget should give 6-8 clusters, got {clusters}"
+    let bytes = mux_placed(
+        "100ms-off",
+        Some((100, 5_000_000)),
+        &packets,
+        KeyFramePlacement::Off,
     );
+    assert_eq!(cluster_and_packet_counts(bytes), (8, 24));
+    // The default layout applies the budget to the packet that arrives
+    // while the audio packet before it is still waiting, and that one
+    // starts the new Cluster (0 40 | 80 120 | 160 200 | ...).
+    let bytes = mux("100ms", Some((100, 5_000_000)), &packets);
+    assert_eq!(cluster_and_packet_counts(bytes), (12, 24));
 }
 
 #[test]
@@ -132,10 +148,23 @@ fn oversize_single_block_is_written_whole() {
     // One block larger than the whole byte budget must still be written
     // (a Cluster exceeds the budget by at most one Block), and the next
     // block lands in a fresh Cluster.
-    let packets = vec![packet(0, 8 * 1024), packet(10, 64)];
-    let bytes = mux("oversize", Some((5_000, 1024)), &packets);
+    let packets = vec![packet(0, 8 * 1024), packet(10, 64), packet(20, 64)];
+    let bytes = mux_placed(
+        "oversize-off",
+        Some((5_000, 1024)),
+        &packets[..2],
+        KeyFramePlacement::Off,
+    );
     let (clusters, got) = cluster_and_packet_counts(bytes);
     assert_eq!(got, 2);
+    assert_eq!(clusters, 2, "the oversize block fills cluster 1 alone");
+    // The default layout applies the budget when a packet arrives, to
+    // what the Cluster holds then: the second packet is written once
+    // the third has arrived and found the Cluster over its budget, and
+    // starts the new one.
+    let bytes = mux("oversize", Some((5_000, 1024)), &packets);
+    let (clusters, got) = cluster_and_packet_counts(bytes);
+    assert_eq!(got, 3);
     assert_eq!(clusters, 2, "the oversize block fills cluster 1 alone");
 }
 

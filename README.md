@@ -1116,7 +1116,10 @@ to register every codec the build enables.
   when the open one would pass 5 s **or** once its Block content
   reaches 5 MB (so a high-bitrate stream rotates on bytes long before
   the duration budget; a Cluster exceeds the byte budget by at most
-  one Block). `MkvMuxer::with_cluster_limits(max_duration_ms,
+  one Block and the audio packet that was waiting). The live layout's
+  budgets are 1 s and 32 KiB — what established muxers give a stream
+  that cannot be sought, so that a reader joining it finds a Cluster
+  start soon. `MkvMuxer::with_cluster_limits(max_duration_ms,
   max_bytes)` tunes both budgets (duration capped at `i16::MAX` ms —
   the Section 10 signed-16-bit Block-timestamp bound; bytes floored at
   1024); `cluster_limits()` reads them back. Smaller budgets buy finer
@@ -1125,20 +1128,34 @@ to register every codec the build enables.
   is before its Cluster's `Timestamp` (a reordered frame, a track a few
   ms behind another) gets a negative offset (§10.1) and stays in the
   Cluster.
-- **Key frames start Clusters.** A video key frame that follows
-  dependent frames of its track opens a new Cluster, and the audio
-  frames still sounding at its timestamp go into that Cluster ahead of
-  it — the two WebM container guidelines a muxer is told to treat as
-  MUST ("Key frames SHOULD be placed at the beginning of clusters",
-  "Audio blocks that contain the video key frame's timecode SHOULD be
-  in the same cluster as the video key frame block"), applied to both
-  DocTypes. To place the boundary the muxer holds the audio packets of
-  a file with a video track until the next video packet arrives (64 at
-  most; a muxer dropped without its trailer writes them). The live
-  layout holds nothing — its key frames start Clusters and every packet
-  goes out as it comes. A track of key frames only starts no Cluster
-  this way; `with_key_frame_clusters(false)` leaves the budgets alone
-  in charge.
+- **Packet placement: the layout established muxers write** (the
+  default, `KeyFramePlacement::Common`; measured, see *Packet
+  placement, measured* below). Packets are written in the order they
+  are given, never reordered. A video key frame starts a new Cluster
+  when the open one already holds more than 4 KiB, and the one audio
+  packet that was given directly before the key frame goes into the
+  new Cluster ahead of it. For that the muxer keeps the most recent
+  audio packet until the next packet arrives — one packet, in every
+  file and layout (the live layout included: an audio packet is on the
+  wire when the call for the packet after it returns; a muxer dropped
+  without its trailer writes it). The Cluster budgets are applied to
+  the packet that arrives, against what the Cluster holds then, so the
+  waiting audio packet starts the new Cluster. A key frame that finds
+  4 KiB or less in the open Cluster stays where it arrived — with
+  Cluster budgets of a fraction of a second, or a few hundred bytes
+  between key frames, key frames sit inside Clusters.
+  `MkvMuxer::with_key_frame_placement` selects the alternatives:
+  `KeyFramePlacement::Guideline` is the WebM container guidelines'
+  muxer section to the letter ("Key frames SHOULD be placed at the
+  beginning of clusters", "Audio blocks that contain the video key
+  frame's timecode SHOULD be in the same cluster as the video key
+  frame block"): every key frame that follows dependent frames of its
+  track starts a Cluster whatever the Cluster holds, with every audio
+  frame still sounding at its timestamp ahead of it, for which the
+  audio packets of a file with video wait for the next video packet
+  (64 at most; none in the live layout); `KeyFramePlacement::Off`
+  (also `with_key_frame_clusters(false)`) leaves the budgets alone in
+  charge and writes every packet when it arrives.
 - **Every audio and subtitle Block is a key frame** (RFC 9559 §10:
   "Usually, all audio and subtitle BlockGroups or SimpleBlocks are
   RAPs"; a RAP "MUST set the keyframe flag" in a `SimpleBlock` and its
@@ -2215,7 +2232,89 @@ played every file, including those with unflagged Opus — the reported
 refusal of such a file ("demuxer seek failed", Chrome 157) did not
 reproduce here. After: 504 of 504.
 `tests/random_access_tracks.rs` and `tests/mux_key_frame_clusters.rs`
-pin the layout rules without the tools.
+pin the layout rules without the tools. The r497 muxer is today's
+`KeyFramePlacement::Guideline`; the default changed in r498 (next
+section).
+
+### Packet placement, measured (r498)
+
+Where does an established muxer put Clusters and Blocks? One was
+available on the test machine (`ffmpeg` 9.0.1; no second one was
+installed), and it was asked for 43 files, e.g.
+
+```
+ffmpeg -f lavfi -i testsrc2=size=160x120:rate=25:duration=20 \
+       -f lavfi -i sine=frequency=440:sample_rate=48000:duration=20 \
+       -c:v libvpx-vp9 -g 50 -keyint_min 50 -c:a libopus out.webm
+```
+
+across VP9 / H.264 / Motion JPEG / FFV1 video with Opus (2.5, 20,
+60 ms frames) / AAC / AC-3 / FLAC / PCM audio as Matroska and WebM; key
+frames every 1, 12, 25, 50, 100, 250 and 500 frames; 25, 29.97 and
+60 fps; three reordered frames; audio alone, video alone, subtitles
+alone, SubRip and WebVTT next to video, two audio tracks; `-live 1`,
+output to a pipe (`-f matroska pipe:1`), `-dash 1`,
+`-cluster_time_limit` and `-cluster_size_limit`. Thresholds were then
+located with stream copies (`ffmpeg -i in.mkv -c copy out.mkv`) of
+synthetic files with chosen packet sizes. The written files were read
+with `examples/layout_report.rs` (one line per file: Clusters, key
+frame positions, Block order, offsets, index; `--blocks` lists every
+Block).
+
+| | the measured muxer | this crate before r498 | this crate now (default) |
+|---|---|---|---|
+| Block order | the order the packets reach the muxer (decode order for reordered video); nothing is moved | same | same |
+| packets kept back | one: the most recent audio packet, until the next packet arrives — also with `-live 1` and on a pipe | every audio packet since the last video packet (64 at most), none in the live layout | one, as measured |
+| a video key frame starts a Cluster | when the open Cluster holds more than 4 KiB (4092 bytes: no; 4097: yes), whether or not dependent frames precede it; so every frame of an all-key track over 4 KiB, and none while a Cluster is still small | after any dependent frame of its track; never on an all-key track | as measured |
+| audio ahead of the key frame in its Cluster | the one packet that arrived directly before it (0 or 1 Block, whichever audio track, overlapping the key frame or not) | every held audio frame still sounding at the key frame, up to 4 Blocks in the matrix | as measured |
+| Cluster budgets | 5 s and 5 MiB; 1 s and 32 KiB with `-live 1` or on a pipe; applied to the arriving packet, the waiting audio packet opening the new Cluster | 5 s and 5 MB in every layout, applied to the Block being written | 5 s and 5 MB (RFC 9559 §25.1); 1 s and 32 KiB live; applied as measured |
+| Block before its Cluster's Timestamp | negative offset (a video frame behind the audio packet that opened the Cluster; reordered frames) | same | same |
+| audio and subtitle Blocks | all key frames | same | same |
+| subtitle Blocks | `BlockGroup` with `BlockDuration`, in arrival order | same | same |
+| Cluster sizes | known, also on a pipe (a Cluster is written when complete) | known in files, unknown-size in the live layout (§23.2) | unchanged |
+| `Cues` | with video: video key frames and every subtitle Block, no audio, in both DocTypes; audio alone: one entry per Cluster; `CueRelativePosition` on every entry; none with `-live 1` or on a pipe | WebM as measured; Matroska adds an audio entry every 500 ms (§22.1), audio alone likewise; none live | unchanged |
+
+Then the placement was compared directly: each of 37 files (the 20
+sources of the strict-player matrix and 17 of the files above) was
+stream-copied by the measured muxer and copied by `examples/remux`,
+and the two Cluster lists (Timestamp, Block count, first Block of every
+Cluster) compared.
+
+| mode | identical Cluster lists, before | now | key frames in mid-Cluster: measured / now |
+|---|---|---|---|
+| file | 8 of 37 | 37 of 37 | 0 / 0 |
+| live | 1 of 37 | 35 of 37 | 12 / 13 |
+| a Cluster every 100 ms | 4 of 37 | 37 of 37 | 262 / 262 |
+| a Cluster every 2000 bytes | 4 of 37 | 28 of 37 | 361 / 363 |
+
+The lists that still differ are cut by a byte budget in both files at
+Blocks whose stored size differs by a few bytes (the measured muxer
+re-wraps some Blocks as `BlockGroup`s and counts a `CRC-32` this crate
+does not write into Clusters).
+
+The strict-player matrix again (504 files, same recipe as above; this
+round's sources are 16 WebM and 4 Matroska files, and the layout is
+counted by `examples/layout_report.rs`):
+
+| | before r498 (= `Guideline`) | now (default) |
+|---|---|---|
+| audio Block stored as a non-key frame | 0 | 0 |
+| WebM `Cues` listing audio next to video | 0 | 0 |
+| video key frame in mid-Cluster after dependent frames | 0 | 116 files: 20 of 72 live, 46 of 72 with a Cluster every 100 ms, 50 of 72 with a Cluster every 2000 bytes; 0 of 288 in the four other modes |
+| key frames first in their Cluster / behind audio only / in mid-Cluster | 1506 / 8630 / 0 | 48 / 7890 / 2198 |
+| most Blocks ahead of a key frame at a Cluster start | 4 | 4 (two audio tracks, 100 ms budget) |
+| a Cluster of one Block in mid-file (small budgets) | 42 | 14 |
+| Cluster timestamps going backwards (reordered video, small budgets) | 2 | 4 |
+| `ffprobe`: packets and parameters equal to the source's, no warnings | 504 | 504 |
+| `ffmpeg`: decode from the start and three seek points, no warnings | 504 | 504 |
+| headless Chrome 158, local page: metadata, playback, five seeks | 420 of 420 (the r497 run; not repeated) | 448 of 448 WebM-source files; the 60 without a Duration (live) play and offer no seek range |
+
+The key frames inside Clusters are where the measured muxer leaves
+them under the same budgets (table above): a key frame does not close
+a Cluster of 4 KiB or less. `KeyFramePlacement::Guideline` keeps the
+left column for callers that want every key frame at a Cluster start.
+`tests/mux_key_frame_clusters.rs` pins both placements without the
+tools.
 
 What the matrix found is listed under `[Unreleased]` in the changelog.
 Not covered, because the local tools produce none: Theora (no encoder
@@ -2707,6 +2806,14 @@ macOS, SSD, shared with other builds); before = 0.0.12 + r494.
 | mux, A/V | 0.46–0.60 s | 0.49–0.61 s | |
 | demux, A/V | 0.23–0.30 s | 0.22–0.25 s | |
 | A/V, peak memory (mux / demux) | 5.3 / 7.3 MiB | 2.8 / 5.0 MiB | |
+
+r498, the default placement (one waiting audio packet in every file,
+budgets applied on arrival), five runs each: mux, audio 1.70–1.77 s
+(10.1–10.5 M packets/s) → 1.94–1.99 s (9.0–9.3 M packets/s), the copy
+of each packet into the slot it waits in; peak memory 62.8 MiB before
+and after. Mux, A/V 0.38–0.47 → 0.36–0.40 s, peak 2.8 → 2.7 MiB; the
+A/V file's Clusters are the same 1445 (every key frame behind one
+audio Block), the audio file has 71 583 Clusters instead of 71 298.
 
 What was wrong:
 

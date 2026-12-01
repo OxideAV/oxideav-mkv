@@ -69,10 +69,52 @@ pub fn open_webm(output: Box<dyn WriteSeek>, streams: &[StreamInfo]) -> Result<B
 /// 9559 §22.1: "once every 500 milliseconds at most").
 const AUDIO_CUE_SPACING_MS: i64 = 500;
 
-/// Most audio packets held back at once while the muxer waits to learn
-/// where a Cluster boundary goes (see
-/// [`MkvMuxer::with_key_frame_clusters`]).
+/// Most audio packets held back at once under
+/// [`KeyFramePlacement::Guideline`] while the muxer waits to learn
+/// where a Cluster boundary goes.
 const MAX_HELD_AUDIO: usize = 64;
+
+/// [`KeyFramePlacement::Common`]: a video key frame starts a new
+/// Cluster when the open one holds more than this many bytes of Blocks.
+const KEY_FRAME_CLUSTER_FLOOR: u64 = 4096;
+
+/// Cluster budgets of the live layout unless
+/// [`MkvMuxer::with_cluster_limits`] set others: a reader joining the
+/// stream waits for a Cluster start.
+const LIVE_CLUSTER_DURATION_MS: i64 = 1_000;
+const LIVE_CLUSTER_MAX_BYTES: u64 = 32 * 1024;
+
+/// Where the muxer puts video key frames and the audio around them
+/// ([`MkvMuxer::with_key_frame_placement`]). Packets are written in the
+/// order they are given under every variant; what differs is where the
+/// Cluster boundaries fall and how long an audio packet may wait for
+/// the packet after it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyFramePlacement {
+    /// The default, and the layout established muxers write (measured;
+    /// see the README): a video key frame starts a new Cluster when the
+    /// open one already holds more than 4 KiB of Blocks, and the one
+    /// audio packet that was written directly before the key frame
+    /// goes into the new Cluster ahead of it. To do that the muxer
+    /// keeps the most recent audio packet of a file with a video track
+    /// until the next packet arrives — one packet, in every layout.
+    #[default]
+    Common,
+    /// The WebM container guidelines' muxer section taken to the
+    /// letter: every video key frame that follows dependent frames of
+    /// its track starts a Cluster, whatever the Cluster holds, and
+    /// every audio frame still sounding at the key frame's timestamp
+    /// goes into the new Cluster ahead of it. The muxer holds the audio
+    /// packets of a file with a video track until the next packet of
+    /// another kind arrives (64 at most); the live layout holds none.
+    /// A track of key frames only starts no Cluster this way.
+    Guideline,
+    /// Key frames start no Clusters: the
+    /// [`MkvMuxer::with_cluster_limits`] budgets alone decide, and
+    /// every packet is written when it arrives.
+    Off,
+}
 
 /// Codec facts of one stream that the per-packet path branches on.
 #[derive(Clone, Copy)]
@@ -87,8 +129,7 @@ struct StreamKind {
     every_frame_rap: bool,
 }
 
-/// An audio packet waiting in [`MkvMuxer::with_key_frame_clusters`]'s
-/// queue, with the `BlockGroup` children it is to be written with and
+/// An audio packet waiting in the [`KeyFramePlacement`] queue, with the `BlockGroup` children it is to be written with and
 /// the time its Block ends (ms on the Segment timeline).
 struct HeldPacket {
     packet: Packet,
@@ -778,18 +819,28 @@ pub struct MkvMuxer {
     dependent_in_cluster: Vec<bool>,
     /// The file has a video track.
     has_video: bool,
-    /// Whether a video key frame that follows dependent frames starts a
-    /// new Cluster — [`MkvMuxer::with_key_frame_clusters`].
-    key_frame_clusters: bool,
+    /// Which video key frames start a new Cluster, and what audio
+    /// waits for them — [`MkvMuxer::with_key_frame_placement`].
+    key_frame_placement: KeyFramePlacement,
+    /// [`MkvMuxer::with_cluster_limits`] was called: the live layout
+    /// keeps the caller's budgets.
+    cluster_limits_set: bool,
     /// The next Block written starts a new Cluster whatever the limits
     /// say (set when a key frame is about to open one).
     force_new_cluster: bool,
     /// Audio packets not written yet, in arrival order: they wait for
-    /// the next non-audio packet, which may be a video key frame that
-    /// starts a new Cluster — the audio frames that are still sounding
-    /// at the key frame's timestamp then go into that Cluster, ahead of
-    /// the key frame. Empty unless the file has a video track.
+    /// the next packet, which may be a video key frame that starts a
+    /// new Cluster — they (or, under [`KeyFramePlacement::Guideline`],
+    /// those still sounding at the key frame's timestamp) then go into
+    /// that Cluster, ahead of the key frame. One packet at most under
+    /// [`KeyFramePlacement::Common`].
+    ///
+    /// The first [`MkvMuxer::held_len`] entries are the queue; those
+    /// behind them are written ones whose payload buffers the next
+    /// packets reuse.
     held_audio: Vec<HeldPacket>,
+    /// Number of packets waiting in [`MkvMuxer::held_audio`].
+    held_len: usize,
     /// Block timestamp (ms) of each stream's last CuePoint.
     last_cue_ms: Vec<Option<i64>>,
     /// Number of `Block` / `SimpleBlock` elements written to the currently
@@ -3494,9 +3545,11 @@ impl MkvMuxer {
             has_video: streams
                 .iter()
                 .any(|s| s.params.media_type == MediaType::Video),
-            key_frame_clusters: true,
+            key_frame_placement: KeyFramePlacement::Common,
+            cluster_limits_set: false,
             force_new_cluster: false,
             held_audio: Vec::new(),
+            held_len: 0,
             last_cue_ms: vec![None; n],
             cluster_block_count: 0,
             seek_cues_entry_offset: 0,
@@ -3598,27 +3651,36 @@ impl MkvMuxer {
         Ok(self)
     }
 
-    /// Choose whether video key frames start Clusters. On (the default):
-    /// a key frame of a video track that follows dependent frames of
-    /// that track in the open Cluster starts a new Cluster, so that a
-    /// reader sent to the key frame by the Cues, or scanning Cluster
-    /// starts, finds it at the head of its Cluster (WebM container
-    /// guidelines, muxer section: "Key frames SHOULD be placed at the
-    /// beginning of clusters"). The audio frames still sounding at the
-    /// key frame's timestamp go into the new Cluster ahead of it (same
-    /// section: "Audio blocks that contain the video key frame's
-    /// timecode SHOULD be in the same cluster as the video key frame
-    /// block"); to place that boundary the muxer holds each audio
-    /// packet of a file that has a video track until the next packet
-    /// of another kind arrives (64 packets at most; a muxer dropped
-    /// without its trailer writes them). The live layout
-    /// ([`MkvMuxer::with_live_streaming`]) holds nothing: its key
-    /// frames start Clusters and every packet goes out as it comes.
+    /// Choose where video key frames and the audio around them go —
+    /// see [`KeyFramePlacement`]. The default,
+    /// [`KeyFramePlacement::Common`], is the layout established muxers
+    /// write: packets in the order given, a key frame at the start of a
+    /// Cluster once the open one holds more than 4 KiB, the audio
+    /// packet written directly before it at the head of that Cluster.
+    /// The [`MkvMuxer::with_cluster_limits`] budgets apply on top under
+    /// every variant.
     ///
-    /// A track made of key frames only starts no Cluster this way, and
-    /// the [`MkvMuxer::with_cluster_limits`] budgets apply on top in
-    /// every case. Off: only the budgets decide, and every packet is
-    /// written as it arrives.
+    /// Must be called before [`Muxer::write_header`].
+    pub fn with_key_frame_placement(&mut self, placement: KeyFramePlacement) -> Result<&mut Self> {
+        if self.header_written {
+            return Err(Error::other(
+                "MKV muxer: with_key_frame_placement called after write_header",
+            ));
+        }
+        self.key_frame_placement = placement;
+        Ok(self)
+    }
+
+    /// Read-only accessor for [`MkvMuxer::with_key_frame_placement`].
+    pub fn key_frame_placement(&self) -> KeyFramePlacement {
+        self.key_frame_placement
+    }
+
+    /// Switch key-frame Clusters on or off: `false` is
+    /// [`KeyFramePlacement::Off`] (the budgets alone cut Clusters and
+    /// no packet waits), `true` goes back from there to the default
+    /// [`KeyFramePlacement::Common`] and leaves any other choice as it
+    /// is. See [`MkvMuxer::with_key_frame_placement`].
     ///
     /// Must be called before [`Muxer::write_header`].
     pub fn with_key_frame_clusters(&mut self, on: bool) -> Result<&mut Self> {
@@ -3627,13 +3689,18 @@ impl MkvMuxer {
                 "MKV muxer: with_key_frame_clusters called after write_header",
             ));
         }
-        self.key_frame_clusters = on;
+        if !on {
+            self.key_frame_placement = KeyFramePlacement::Off;
+        } else if self.key_frame_placement == KeyFramePlacement::Off {
+            self.key_frame_placement = KeyFramePlacement::Common;
+        }
         Ok(self)
     }
 
-    /// Read-only accessor for [`MkvMuxer::with_key_frame_clusters`].
+    /// Read-only accessor: whether video key frames start Clusters
+    /// (any [`KeyFramePlacement`] but `Off`).
     pub fn key_frame_clusters(&self) -> bool {
-        self.key_frame_clusters
+        self.key_frame_placement != KeyFramePlacement::Off
     }
 
     /// Read-only accessor: `true` when
@@ -3685,12 +3752,14 @@ impl MkvMuxer {
         }
         self.cluster_max_ms = max_duration_ms as i64;
         self.cluster_max_bytes = max_bytes;
+        self.cluster_limits_set = true;
         Ok(self)
     }
 
     /// Read-only accessor: the `(max_duration_ms, max_bytes)` Cluster
-    /// budgets in effect (the RFC 9559 §25.1 recommended `(5000,
-    /// 5_000_000)` unless [`MkvMuxer::with_cluster_limits`] changed them).
+    /// budgets in effect: the RFC 9559 §25.1 recommended `(5000,
+    /// 5_000_000)`, or `(1000, 32_768)` in the live layout, unless
+    /// [`MkvMuxer::with_cluster_limits`] set others.
     pub fn cluster_limits(&self) -> (u32, u64) {
         (self.cluster_max_ms as u32, self.cluster_max_bytes)
     }
@@ -3966,6 +4035,12 @@ impl MkvMuxer {
     /// (`PrevSize` stays real; the previous Cluster's size is known even
     /// live).
     ///
+    /// A live stream's Clusters are short — 1 s and 32 KiB at most,
+    /// the budgets established muxers give a stream that cannot be
+    /// sought (measured; see the README) — so that a reader joining
+    /// finds a Cluster start soon; [`MkvMuxer::with_cluster_limits`]
+    /// (called before or after) sets others.
+    ///
     /// Off by default. Must be called before [`Muxer::write_header`].
     /// The in-tree demuxer pairs naturally: a resilient open
     /// ([`crate::demux::open_resilient`]) of a live capture demuxes the
@@ -3996,6 +4071,10 @@ impl MkvMuxer {
             ));
         }
         self.live_streaming = true;
+        if !self.cluster_limits_set {
+            self.cluster_max_ms = LIVE_CLUSTER_DURATION_MS;
+            self.cluster_max_bytes = LIVE_CLUSTER_MAX_BYTES;
+        }
         Ok(self)
     }
 
@@ -4019,7 +4098,9 @@ impl MkvMuxer {
     /// * the live layout ([`MkvMuxer::with_live_streaming`]) hands the
     ///   sink everything it has at the end of every `write_header`,
     ///   `write_packet*` and `write_live_tags` call, whatever the size —
-    ///   a packet is on the wire when the call that wrote it returns —
+    ///   a packet is on the wire when the call that wrote it returns
+    ///   (the most recent audio packet goes out with the packet after
+    ///   it, unless [`KeyFramePlacement::Off`] is chosen) —
     ///   and never calls `seek` on the sink apart from one position
     ///   query before the first byte (a sink that cannot answer it is
     ///   taken to start at offset 0), so a forward-only sink behind a
@@ -8035,34 +8116,84 @@ impl MkvMuxer {
                 stream_idx
             )));
         }
-        if !self.key_frame_clusters || !self.has_video {
+        let placement = self.key_frame_placement;
+        let media_type = self.streams[stream_idx].params.media_type;
+        if placement == KeyFramePlacement::Common && self.cluster_open {
+            // The budgets and the key-frame rule are applied to the
+            // packet as it arrives, against what the Cluster holds
+            // then; the audio packet still waiting starts the new
+            // Cluster, ahead of the packet that asked for it.
+            let reach_ms = self.block_start_ms(stream_idx, packet);
+            let body = self
+                .output
+                .stream_position()
+                .unwrap_or(0)
+                .saturating_sub(self.cluster_body_start_abs);
+            if reach_ms - self.cluster_timecode_ms > self.cluster_max_ms
+                || body > self.cluster_max_bytes
+                || (media_type == MediaType::Video
+                    && packet.flags.keyframe
+                    && body > KEY_FRAME_CLUSTER_FLOOR)
+            {
+                self.force_new_cluster = true;
+            }
+        }
+        if media_type == MediaType::Audio && placement == KeyFramePlacement::Common {
+            // The most recent audio packet waits for the packet after
+            // it, in every file and layout.
+            return self.hold_audio(stream_idx, packet, group, 1);
+        }
+        if placement == KeyFramePlacement::Off || !self.has_video {
+            self.flush_held()?;
             return self.write_block(packet, group);
         }
-        let media_type = self.streams[stream_idx].params.media_type;
-        // A live stream hands each packet on as it comes (§23.2): the
-        // key frame still starts its Cluster, the audio is not held.
-        if media_type == MediaType::Audio && !self.live_streaming {
-            return self.hold_audio(stream_idx, packet, group);
+        if media_type == MediaType::Audio {
+            match placement {
+                // A live stream hands each packet on as it comes
+                // (§23.2): the key frame still starts its Cluster, the
+                // audio is not held.
+                KeyFramePlacement::Guideline if !self.live_streaming => {
+                    return self.hold_audio(stream_idx, packet, group, MAX_HELD_AUDIO);
+                }
+                _ => {}
+            }
         }
-        // A key frame after dependent frames of its track: the Cluster
-        // boundary goes before the first held audio frame that is still
-        // sounding at the key frame's timestamp (or starts after it).
-        if media_type == MediaType::Video
-            && packet.flags.keyframe
-            && self.cluster_open
-            && self.dependent_in_cluster[stream_idx]
-        {
-            let (key_ms, _) = self.block_span_ms(stream_idx, packet);
-            let split = self
-                .held_audio
-                .iter()
-                .position(|h| h.end_ms > key_ms)
-                .unwrap_or(self.held_audio.len());
-            self.write_held(split)?;
-            self.force_new_cluster = true;
+        if media_type == MediaType::Video && packet.flags.keyframe && self.cluster_open {
+            match placement {
+                // Decided above.
+                KeyFramePlacement::Common => {}
+                // A key frame after dependent frames of its track: the
+                // boundary goes before the first held audio frame that
+                // is still sounding at the key frame's timestamp (or
+                // starts after it).
+                KeyFramePlacement::Guideline => {
+                    if self.dependent_in_cluster[stream_idx] {
+                        let (key_ms, _) = self.block_span_ms(stream_idx, packet);
+                        let split = self.held_audio[..self.held_len]
+                            .iter()
+                            .position(|h| h.end_ms > key_ms)
+                            .unwrap_or(self.held_len);
+                        self.write_held(split)?;
+                        self.force_new_cluster = true;
+                    }
+                }
+                KeyFramePlacement::Off => {}
+            }
         }
         self.flush_held()?;
         self.write_block(packet, group)
+    }
+
+    /// The timestamp the Block of `packet` will have on the Segment
+    /// timeline, in ms. Reads the muxer's state without changing it.
+    fn block_start_ms(&self, stream_idx: usize, packet: &Packet) -> i64 {
+        let pts = packet.pts.unwrap_or(self.stream_pts[stream_idx]);
+        let delay = if self.timestamps_as_written {
+            0
+        } else {
+            self.codec_delay_ms[stream_idx]
+        };
+        pts_to_ms(pts, self.streams[stream_idx].time_base).saturating_add(delay)
     }
 
     /// Where the Block of `packet` will sit on the Segment timeline, in
@@ -8076,12 +8207,16 @@ impl MkvMuxer {
         } else {
             self.codec_delay_ms[stream_idx]
         };
-        let start = pts_to_ms(pts, tb).saturating_add(delay);
-        let duration = self
+        let start = self.block_start_ms(stream_idx, packet);
+        // The end is where the next packet of the track starts: the
+        // sum is rounded, not the two terms.
+        let end = self
             .packet_duration(stream_idx, packet)
-            .map(|d| pts_to_ms(d, tb).max(0))
-            .unwrap_or(0);
-        (start, start.saturating_add(duration))
+            .filter(|d| *d > 0)
+            .map_or(start, |d| {
+                pts_to_ms(pts.saturating_add(d), tb).saturating_add(delay)
+            });
+        (start, end.max(start))
     }
 
     /// The packet's duration in the stream time base: its own, or for
@@ -8101,50 +8236,78 @@ impl MkvMuxer {
         })
     }
 
-    /// Keep an audio packet back until the next packet of another kind
-    /// says where the Cluster boundary goes. The queue is bounded: past
-    /// [`MAX_HELD_AUDIO`] the oldest packet is written (a stretch
-    /// without video).
+    /// Keep an audio packet back until a later packet says where the
+    /// Cluster boundary goes. The queue is bounded: past `most` packets
+    /// the oldest is written.
     fn hold_audio(
         &mut self,
         stream_idx: usize,
         packet: &Packet,
         group: Option<&BlockGroupOptions>,
+        most: usize,
     ) -> Result<()> {
-        let (_, end_ms) = self.block_span_ms(stream_idx, packet);
-        self.write_held((self.held_audio.len() + 1).saturating_sub(MAX_HELD_AUDIO))?;
+        // Only a queue of several asks where its packets end.
+        let end_ms = if most > 1 {
+            self.block_span_ms(stream_idx, packet).1
+        } else {
+            0
+        };
+        self.write_held((self.held_len + 1).saturating_sub(most))?;
         // The timestamp the packet has now: the running counter it
         // would be given moves on with the packets written before it.
-        let mut packet = packet.clone();
         let pts = packet.pts.unwrap_or(self.stream_pts[stream_idx]);
-        packet.pts = Some(pts);
         self.stream_pts[stream_idx] =
-            pts.saturating_add(self.packet_duration(stream_idx, &packet).unwrap_or(0));
-        self.held_audio.push(HeldPacket {
-            packet,
-            group: group.cloned(),
-            end_ms,
-        });
+            pts.saturating_add(self.packet_duration(stream_idx, packet).unwrap_or(0));
+        // A copy of the packet, in the storage of one written before
+        // (no allocation per packet once the queue is warm).
+        if self.held_len == self.held_audio.len() {
+            self.held_audio.push(HeldPacket {
+                packet: Packet::new(packet.stream_index, packet.time_base, Vec::new()),
+                group: None,
+                end_ms: 0,
+            });
+        }
+        let slot = &mut self.held_audio[self.held_len];
+        slot.packet.stream_index = packet.stream_index;
+        slot.packet.time_base = packet.time_base;
+        slot.packet.pts = Some(pts);
+        slot.packet.dts = packet.dts;
+        slot.packet.duration = packet.duration;
+        slot.packet.flags = packet.flags;
+        slot.packet.data.clear();
+        slot.packet.data.extend_from_slice(&packet.data);
+        slot.group = group.cloned();
+        slot.end_ms = end_ms;
+        self.held_len += 1;
         Ok(())
     }
 
     /// Write the first `count` held audio packets.
     fn write_held(&mut self, count: usize) -> Result<()> {
+        let count = count.min(self.held_len);
         if count == 0 {
             return Ok(());
         }
-        let rest = self.held_audio.split_off(count.min(self.held_audio.len()));
-        let ready = std::mem::replace(&mut self.held_audio, rest);
-        for h in &ready {
+        // Taken out and put back: `write_block` needs the muxer.
+        let mut held = std::mem::take(&mut self.held_audio);
+        let mut result = Ok(());
+        for h in &held[..count] {
             // The track's running clock already counts every held
             // packet (`hold_audio`); writing an earlier one must not
             // set it back.
             let i = h.packet.stream_index as usize;
             let clock = self.stream_pts[i];
-            self.write_block(&h.packet, h.group.as_ref())?;
+            result = self.write_block(&h.packet, h.group.as_ref());
             self.stream_pts[i] = clock;
+            if result.is_err() {
+                break;
+            }
         }
-        Ok(())
+        // The written entries go behind the ones still waiting.
+        held[..self.held_len].rotate_left(count);
+        self.held_len -= count;
+        self.held_audio = held;
+        result
     }
 
     /// Whether audio Blocks get CuePoints. Not in a WebM file that has
@@ -8159,7 +8322,7 @@ impl MkvMuxer {
 
     /// Write every held audio packet.
     fn flush_held(&mut self) -> Result<()> {
-        self.write_held(self.held_audio.len())
+        self.write_held(self.held_len)
     }
 
     /// Turn one packet into a Block of the open Cluster (or of a new
@@ -8289,12 +8452,16 @@ impl MkvMuxer {
         // signed-16-bit Block-timestamp bound on either side (a Block
         // before the Cluster's Timestamp — a reordered frame, a track
         // a few ms behind another — has a negative offset, §10.1).
+        // Under `KeyFramePlacement::Common` the budgets were applied
+        // when the packet arrived (`write_packet_inner`).
+        let budgets_here = self.key_frame_placement != KeyFramePlacement::Common;
         let needs_new_cluster = !self.cluster_open
             || self.force_new_cluster
-            || pts_ms - self.cluster_timecode_ms > self.cluster_max_ms
             || pts_ms - self.cluster_timecode_ms > i16::MAX as i64
             || pts_ms - self.cluster_timecode_ms < i16::MIN as i64
-            || self.cluster_bytes >= self.cluster_max_bytes;
+            || (budgets_here
+                && (pts_ms - self.cluster_timecode_ms > self.cluster_max_ms
+                    || self.cluster_bytes >= self.cluster_max_bytes));
         self.force_new_cluster = false;
         if needs_new_cluster {
             // Flush the in-flight lace on the SAME track before

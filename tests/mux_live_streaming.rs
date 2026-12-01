@@ -33,8 +33,9 @@ fn pcm_stream() -> StreamInfo {
     }
 }
 
-/// Mux 13 one-second-spaced PCM packets (3 Clusters at the muxer's ~5 s
-/// cadence) with the requested muxer options.
+/// Mux 13 one-second-spaced PCM packets with the requested muxer
+/// options: 3 Clusters, cut by a 5 s budget alone and with every
+/// packet written as it arrives (the layout these tests seek in).
 fn mux_file(tag: &str, live: bool, hints: bool) -> Vec<u8> {
     let stream = pcm_stream();
     let streams = vec![stream.clone()];
@@ -43,8 +44,11 @@ fn mux_file(tag: &str, live: bool, hints: bool) -> Vec<u8> {
         let f = std::fs::File::create(&tmp).unwrap();
         let ws: Box<dyn WriteSeek> = Box::new(f);
         let mut mux = oxideav_mkv::mux::MkvMuxer::new_matroska(ws, &streams).unwrap();
+        mux.with_key_frame_placement(oxideav_mkv::mux::KeyFramePlacement::Off)
+            .unwrap();
         if live {
             mux.with_live_streaming().unwrap();
+            mux.with_cluster_limits(5_000, 5_000_000).unwrap();
         }
         if hints {
             mux.with_cluster_position_hints().unwrap();

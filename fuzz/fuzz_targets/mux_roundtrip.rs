@@ -32,7 +32,7 @@ use oxideav_core::{
     SampleFormat, StreamInfo, TimeBase,
 };
 use oxideav_mkv::demux::MkvDemuxer;
-use oxideav_mkv::mux::{LacingMode, MkvMuxer, MkvTrackTiming};
+use oxideav_mkv::mux::{KeyFramePlacement, LacingMode, MkvMuxer, MkvTrackTiming};
 
 #[derive(Clone, Default)]
 struct Sink(Arc<Mutex<Cursor<Vec<u8>>>>);
@@ -55,6 +55,7 @@ impl Seek for Sink {
 struct Plan {
     kinds: Vec<u8>,
     layout: u8,
+    placement: KeyFramePlacement,
     lacing: LacingMode,
     cluster_ms: u32,
     cluster_bytes: u64,
@@ -95,6 +96,11 @@ fn plan(data: &[u8]) -> Option<Plan> {
     let n_streams = (data[0] % 3) as usize + 1;
     let kinds: Vec<u8> = (0..n_streams).map(|i| (data[1] >> (2 * i)) % 3).collect();
     let layout = data[2] % 3;
+    let placement = match data[6] % 3 {
+        0 => KeyFramePlacement::Common,
+        1 => KeyFramePlacement::Guideline,
+        _ => KeyFramePlacement::Off,
+    };
     let lacing = match data[3] % 4 {
         0 => LacingMode::None,
         1 => LacingMode::Xiph,
@@ -126,6 +132,7 @@ fn plan(data: &[u8]) -> Option<Plan> {
     Some(Plan {
         kinds,
         layout,
+        placement,
         lacing,
         cluster_ms,
         cluster_bytes,
@@ -154,6 +161,8 @@ fn mux(plan: &Plan, buffer: usize) -> Vec<u8> {
             m.with_live_streaming().expect("live");
         }
     }
+    m.with_key_frame_placement(plan.placement)
+        .expect("placement");
     m.with_block_lacing(plan.lacing).expect("lacing");
     // Audio tracks state a DefaultDuration (0 = none): what lets the
     // muxer lace frames that are exactly that far apart.

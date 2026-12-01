@@ -165,23 +165,35 @@ fn the_live_layout_writes_forward_only_and_delivers_every_packet() {
     // One position query before the first byte, answered with an error;
     // nothing after it.
     assert_eq!(pipe.seek_calls.load(Ordering::Relaxed), 1);
-    // The header is out before the first packet, and each packet's
-    // bytes are on the sink when its `write_packet` returns.
+    // The header is out before the first packet, and when a
+    // `write_packet` call returns every packet given so far is on the
+    // sink — but for the most recent audio packet, which goes out with
+    // the packet after it (`KeyFramePlacement::Common`).
     assert!(seen[0] > 0, "header delivered by write_header");
     let all = packets();
+    let audio = |p: &Packet| p.stream_index == 1;
+    let mut given = 0;
     for (i, p) in all.iter().enumerate() {
-        let grew = seen[i + 1] - seen[i];
+        given += p.data.len();
+        let waiting = if audio(p) { p.data.len() } else { 0 };
+        let out = seen[i + 1] - seen[0];
         assert!(
-            grew >= p.data.len(),
-            "packet {i}: {grew} bytes reached the sink for a {}-byte frame",
-            p.data.len()
+            out >= given - waiting,
+            "packet {i}: {out} bytes on the sink, {given} given, {waiting} may wait"
         );
+        if !audio(p) {
+            assert!(out >= given, "packet {i}: a video packet waits for nothing");
+        }
     }
-    assert_eq!(
-        *seen.last().unwrap(),
-        pipe.len(),
-        "the trailer adds nothing"
-    );
+    // The trailer adds the audio packet that was waiting, if the last
+    // packet was one, and nothing else.
+    let last = all.last().unwrap();
+    let tail = pipe.len() - *seen.last().unwrap();
+    if audio(last) {
+        assert!(tail >= last.data.len() && tail < last.data.len() + 64);
+    } else {
+        assert_eq!(tail, 0, "the trailer adds nothing");
+    }
 
     // It reads back whole.
     let rs: Box<dyn ReadSeek> = Box::new(Cursor::new(pipe.bytes()));

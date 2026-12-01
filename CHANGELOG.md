@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+Default packet placement, set to what an established muxer writes
+(measured on files a black-box muxer wrote; method and tables in the
+README, "Packet placement, measured"). This replaces the placement
+introduced earlier in this unreleased cycle (next "Changed" section),
+which stays available as `KeyFramePlacement::Guideline`:
+
+- The muxer no longer holds the audio packets of a file with video
+  until the next video packet (up to 64). It keeps one packet: the most
+  recent audio packet, until the next packet of any track arrives — in
+  every file and layout, the live layout included. Packets are written
+  in the order given, as before.
+- A video key frame starts a new Cluster when the open one holds more
+  than 4 KiB (before: whenever a dependent frame of its track was in
+  the Cluster). A track of key frames only now gets a Cluster roughly
+  every 4 KiB, one per frame for larger frames; a key frame that finds
+  4 KiB or less stays inside the Cluster (short Cluster budgets, very
+  small groups of pictures).
+- The audio packet given directly before such a key frame opens the
+  new Cluster (before: every held audio frame still sounding at the
+  key frame's timestamp).
+- The Cluster budgets are applied to the packet that arrives, against
+  what the Cluster holds then; the waiting audio packet starts the new
+  Cluster. An audio-only file with 20 ms packets is cut at 0, 5000,
+  10000 ms instead of 0, 5020, 10040.
+- The live layout's Cluster budgets are 1 s and 32 KiB instead of 5 s
+  and 5 MB, unless `with_cluster_limits` sets others (in either call
+  order).
+
+### Added
+
+- `KeyFramePlacement` (`Common` — the default above, `Guideline`,
+  `Off`) with `MkvMuxer::with_key_frame_placement` /
+  `key_frame_placement`. `with_key_frame_clusters(false)` is `Off`;
+  `with_key_frame_clusters(true)` returns from `Off` to `Common`.
+- `examples/layout_report.rs`: one line per file on where its Clusters,
+  key frames, Blocks and CuePoints are; `examples/remux` takes
+  `--placement common|guideline|off`.
+- The `mux_roundtrip` fuzz target and `tests/mux_roundtrip_property.rs`
+  pick a placement per schedule.
+
+### Performance
+
+- 2 GiB synthetic files (`examples/large_file.rs`), default placement:
+  audio-only mux 10.1–10.5 → 9.0–9.3 M packets/s (each packet is
+  copied into the slot it waits in; no allocation per packet), peak
+  memory unchanged at 63 MiB; A/V mux and its 2.8 MiB peak unchanged.
+
 ### Fixed
 
 Files this crate writes, as strict players read them:
@@ -44,7 +93,9 @@ Files this crate writes, as strict players read them:
   as the video key frame block"). To place the boundary the muxer holds
   the audio packets of a file with a video track until the next video
   packet arrives (64 at most). `MkvMuxer::with_key_frame_clusters(false)`
-  restores Clusters cut by the duration / size budgets alone.
+  restores Clusters cut by the duration / size budgets alone. (No
+  longer the default: see the section above; this is
+  `KeyFramePlacement::Guideline`.)
 - A WebM file with a video track indexes video key frames only
   (guidelines: "The Cues element SHOULD contain only video key frames";
   RFC 9559 §22.1 allows audio to be skipped). Matroska files and

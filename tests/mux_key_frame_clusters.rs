@@ -1,12 +1,21 @@
 //! Cluster layout around video key frames.
 //!
-//! WebM container guidelines, muxer section (whose SHOULDs a muxer is
-//! told to treat as MUST): "Key frames SHOULD be placed at the beginning
-//! of clusters", "Audio blocks that contain the video key frame's
-//! timecode SHOULD be in the same cluster as the video key frame block",
-//! "The Cues element SHOULD contain only video key frames". RFC 9559
-//! §10.1 / §11.2: a Block's timestamp is a signed offset from its
-//! Cluster's Timestamp.
+//! The default (`KeyFramePlacement::Common`) is the layout established
+//! muxers write, measured on files a black-box muxer wrote (README,
+//! "Packet placement"): packets in the order given; a video key frame
+//! starts a Cluster once the open one holds more than 4 KiB; the audio
+//! packet written directly before the key frame goes into the new
+//! Cluster ahead of it; the Cluster budgets are applied to the packet
+//! that arrives while that one audio packet still waits.
+//!
+//! `KeyFramePlacement::Guideline` is the WebM container guidelines'
+//! muxer section to the letter (whose SHOULDs a muxer is told to treat
+//! as MUST): "Key frames SHOULD be placed at the beginning of
+//! clusters", "Audio blocks that contain the video key frame's
+//! timecode SHOULD be in the same cluster as the video key frame
+//! block". Both: "The Cues element SHOULD contain only video key
+//! frames"; RFC 9559 §10.1 / §11.2: a Block's timestamp is a signed
+//! offset from its Cluster's Timestamp.
 
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
@@ -18,7 +27,7 @@ use oxideav_core::{
 use oxideav_mkv::demux::{MkvDemuxer, open_typed};
 use oxideav_mkv::ebml::{VINT_UNKNOWN_SIZE, read_element_header};
 use oxideav_mkv::ids;
-use oxideav_mkv::mux::{MkvMuxer, MkvTrackCodecTiming};
+use oxideav_mkv::mux::{KeyFramePlacement, MkvMuxer, MkvTrackCodecTiming};
 
 const TB: TimeBase = TimeBase::new(1, 1000);
 
@@ -162,16 +171,251 @@ fn clusters(bytes: &[u8]) -> Vec<(u64, i64, Vec<Stored>)> {
 /// written 7 ms late (a `CodecDelay`), so that an audio Block straddles
 /// every video key frame.
 fn programme() -> (Vec<StreamInfo>, Vec<Packet>) {
+    programme_of(120, 50)
+}
+
+/// [`programme`] with video frames of `frame_bytes` and a key frame
+/// every `gop` frames.
+fn programme_of(frame_bytes: usize, gop: i64) -> (Vec<StreamInfo>, Vec<Packet>) {
     let streams = vec![stream(0, video("vp9")), stream(1, audio("opus"))];
     let mut packets = Vec::new();
     for i in 0..500i64 {
         packets.push(packet(1, i * 20, Some(20), false, vec![0xF8, i as u8, 1]));
         if i % 2 == 0 {
             let n = i / 2;
-            packets.push(packet(0, n * 40, Some(40), n % 50 == 0, vec![n as u8; 120]));
+            let frame = vec![n as u8; frame_bytes];
+            packets.push(packet(0, n * 40, Some(40), n % gop == 0, frame));
         }
     }
     (streams, packets)
+}
+
+fn guideline(m: &mut MkvMuxer) {
+    m.with_key_frame_placement(KeyFramePlacement::Guideline)
+        .unwrap();
+}
+
+/// The file reads back in the order it was written.
+fn assert_reads_back_in_order(bytes: Vec<u8>, packets: &[Packet]) {
+    let mut dmx = open(bytes);
+    let read = drain(&mut dmx);
+    assert_eq!(read.len(), packets.len());
+    for (r, w) in read.iter().zip(packets) {
+        assert_eq!((r.stream_index, r.pts), (w.stream_index, w.pts));
+        assert_eq!(r.data, w.data);
+    }
+}
+
+#[test]
+fn the_default_puts_the_audio_packet_before_a_key_frame_at_the_head_of_its_cluster() {
+    let (streams, packets) = programme();
+    for (webm, delayed) in [(false, false), (true, false), (true, true)] {
+        let bytes = mux(webm, &streams, &packets, |m| {
+            assert_eq!(m.key_frame_placement(), KeyFramePlacement::Common);
+            if delayed {
+                delayed_audio(m);
+            }
+        });
+        let late = if delayed { 7 } else { 0 };
+        let clusters = clusters(&bytes);
+        // One Cluster per key frame: each two-second group is more
+        // than 4 KiB.
+        assert_eq!(clusters.len(), 5, "webm {webm} delayed {delayed}");
+        for (n, (_, ts, blocks)) in clusters.iter().enumerate() {
+            let key_ms = n as i64 * 2000;
+            // The audio packet given directly before the key frame
+            // (stamped at the key frame's time here) opens the Cluster
+            // and the key frame follows it — with a negative offset
+            // when the audio track is written late.
+            assert_eq!(blocks[0], (2, key_ms + late, true), "cluster {n}");
+            assert_eq!(blocks[1], (1, key_ms, true), "cluster {n}");
+            assert_eq!(*ts, key_ms + late);
+            // No other key frame in it, and the audio packet before
+            // that one stayed in the Cluster before.
+            assert!(blocks[2..].iter().all(|b| b.0 != 1 || !b.2));
+            if n > 0 {
+                let before = clusters[n - 1].2.last().unwrap();
+                assert_eq!(*before, (2, key_ms - 20 + late, true));
+            }
+        }
+        assert_reads_back_in_order(bytes, &packets);
+    }
+}
+
+#[test]
+fn the_default_leaves_a_key_frame_inside_a_cluster_of_4_kib_or_less() {
+    // 20-byte frames, a key frame every 10: 400 ms of this is under
+    // 1 KiB, so most key frames find a Cluster too small to close.
+    let (streams, packets) = programme_of(20, 10);
+    let bytes = mux(false, &streams, &packets, |_| {});
+    let clusters = clusters(&bytes);
+    let sizes: Vec<u64> = clusters.windows(2).map(|w| w[1].0 - w[0].0).collect();
+    assert!(clusters.len() >= 3, "{}", clusters.len());
+    // Every Cluster a key frame closed held more than 4 KiB, and not
+    // much more: the first key frame to find it so closed it.
+    for (n, size) in sizes.iter().enumerate() {
+        assert!(*size > 4096 && *size < 4096 + 1200, "cluster {n}: {size}");
+    }
+    let (mut heads, mut inside) = (0, 0);
+    for (n, (_, _, blocks)) in clusters.iter().enumerate() {
+        for (i, b) in blocks.iter().enumerate() {
+            if b.0 == 1 && b.2 {
+                if i <= 1 {
+                    heads += 1;
+                    assert!(i == 1 || n == 0);
+                } else {
+                    inside += 1;
+                }
+            }
+        }
+        if n > 0 {
+            assert_eq!(blocks[0].0, 2, "cluster {n} opens with the waiting audio");
+            assert_eq!((blocks[1].0, blocks[1].2), (1, true), "cluster {n}");
+        }
+    }
+    assert_eq!(heads, clusters.len());
+    assert_eq!(heads + inside, 25);
+    assert!(inside > heads);
+    assert_reads_back_in_order(bytes, &packets);
+
+    // The same under a small Cluster budget: 500 ms of the programme is
+    // under 4 KiB, so no key frame closes a Cluster — the budget does.
+    let (streams, packets) = programme();
+    let bytes = mux(false, &streams, &packets, |m| {
+        m.with_cluster_limits(500, 1 << 20).unwrap();
+    });
+    let clusters = self::clusters(&bytes);
+    assert_eq!(clusters.len(), 20);
+    for (n, (_, ts, blocks)) in clusters.iter().enumerate() {
+        assert!(blocks.iter().all(|b| b.1 - ts <= 500));
+        // The key frame at each two-second mark is where the packets
+        // put it, behind the frames of the Cluster it arrived in.
+        if n % 4 == 3 && n < 19 {
+            let at = blocks.iter().position(|b| b.0 == 1 && b.2);
+            assert!(at.is_some_and(|i| i > 1), "cluster {n}: {at:?}");
+        }
+    }
+}
+
+#[test]
+fn the_default_gives_a_track_of_key_frames_a_cluster_every_4_kib() {
+    let streams = [stream(0, video("ffv1")), stream(1, audio("flac"))];
+    let mut packets = Vec::new();
+    for i in 0..100i64 {
+        packets.push(packet(1, i * 40, Some(40), true, vec![1; 50]));
+        packets.push(packet(0, i * 40, Some(40), true, vec![2; 300]));
+    }
+    let bytes = mux(false, &streams, &packets, |_| {});
+    let clusters = clusters(&bytes);
+    // 364 bytes a frame pair: a Cluster every twelve pairs.
+    assert_eq!(clusters.len(), 9);
+    for (n, (_, _, blocks)) in clusters.iter().enumerate() {
+        assert_eq!(blocks[0].0, 2, "cluster {n}");
+        assert_eq!(blocks[1].0, 1, "cluster {n}");
+        if n + 1 < clusters.len() {
+            assert_eq!(blocks.len(), 24, "cluster {n}");
+        }
+    }
+    // Frames past the floor each start their own Cluster.
+    let big: Vec<Packet> = packets
+        .iter()
+        .map(|p| {
+            let mut p = p.clone();
+            if p.stream_index == 0 {
+                p.data = vec![2; 5000];
+            }
+            p
+        })
+        .collect();
+    let bytes = mux(false, &streams, &big, |_| {});
+    assert_eq!(self::clusters(&bytes).len(), 100);
+}
+
+#[test]
+fn the_default_applies_the_budgets_to_the_arriving_packet() {
+    // Audio alone, 20 ms packets, the 5 s budget: the packet at 5020
+    // is the first more than 5 s after the Cluster's Timestamp; the
+    // one before it was still waiting and starts the new Cluster.
+    let streams = [stream(0, audio("opus"))];
+    let packets: Vec<Packet> = (0..600i64)
+        .map(|i| packet(0, i * 20, Some(20), true, vec![0xF8, i as u8]))
+        .collect();
+    let starts = |bytes: &[u8]| -> Vec<i64> { clusters(bytes).iter().map(|c| c.1).collect() };
+    let bytes = mux(false, &streams, &packets, |_| {});
+    assert_eq!(starts(&bytes), [0, 5000, 10000]);
+    assert_reads_back_in_order(bytes, &packets);
+    // Written as they arrive, it is the packet at 5020 itself.
+    let bytes = mux(false, &streams, &packets, |m| {
+        m.with_key_frame_placement(KeyFramePlacement::Off).unwrap();
+    });
+    assert_eq!(starts(&bytes), [0, 5020, 10040]);
+}
+
+#[test]
+fn the_default_holds_back_one_audio_packet_and_nothing_else() {
+    let (streams, packets) = programme();
+    for placement in [KeyFramePlacement::Common, KeyFramePlacement::Off] {
+        let sink = Sink::default();
+        let mut m = MkvMuxer::new_webm(Box::new(sink.clone()), &streams).unwrap();
+        m.with_key_frame_placement(placement).unwrap();
+        m.with_output_buffer(0).unwrap();
+        m.write_header().unwrap();
+        let header = sink.bytes().len();
+        let mut given = 0;
+        for (i, p) in packets.iter().enumerate() {
+            m.write_packet(p).unwrap();
+            given += p.data.len();
+            let out = sink.bytes().len() - header;
+            let waits = placement == KeyFramePlacement::Common && p.stream_index == 1;
+            if waits {
+                // Everything before it is out; it is not.
+                assert!(out >= given - p.data.len(), "packet {i}");
+                let blocks: usize = clusters(&sink.bytes()).iter().map(|c| c.2.len()).sum();
+                assert_eq!(blocks, i, "packet {i}");
+            } else {
+                assert!(out >= given, "packet {i}: {out} of {given} bytes out");
+            }
+        }
+        m.write_trailer().unwrap();
+        drop(m);
+        assert_reads_back_in_order(sink.bytes(), &packets);
+    }
+}
+
+#[test]
+fn a_live_stream_has_one_second_clusters_and_the_same_placement() {
+    // Frames of 400 bytes: a second of the programme is over 4 KiB.
+    let (streams, packets) = programme_of(400, 50);
+    let bytes = mux(true, &streams, &packets, |m| {
+        m.with_live_streaming().unwrap();
+        assert_eq!(m.cluster_limits(), (1000, 32 * 1024));
+    });
+    let clusters = clusters(&bytes);
+    assert_eq!(clusters.len(), 10);
+    for (n, (_, ts, blocks)) in clusters.iter().enumerate() {
+        assert!(blocks.iter().all(|b| b.1 - ts <= 1000), "cluster {n}");
+        // A Cluster on every key frame, opened by the audio packet
+        // given before it.
+        if n % 2 == 0 {
+            assert_eq!(blocks[0], (2, n as i64 * 1000, true), "cluster {n}");
+            assert_eq!(blocks[1], (1, n as i64 * 1000, true), "cluster {n}");
+        }
+        assert!(blocks[2..].iter().all(|b| b.0 != 1 || !b.2));
+    }
+    assert_reads_back_in_order(bytes, &packets);
+
+    // Budgets the caller set are kept, whichever call comes first.
+    for limits_first in [true, false] {
+        let mut m = MkvMuxer::new_webm(Box::new(Sink::default()), &streams).unwrap();
+        if limits_first {
+            m.with_cluster_limits(250, 1 << 20).unwrap();
+            m.with_live_streaming().unwrap();
+        } else {
+            m.with_live_streaming().unwrap();
+            m.with_cluster_limits(250, 1 << 20).unwrap();
+        }
+        assert_eq!(m.cluster_limits(), (250, 1 << 20));
+    }
 }
 
 fn mux(
@@ -202,13 +446,15 @@ fn delayed_audio(m: &mut MkvMuxer) {
 }
 
 #[test]
-fn a_key_frame_after_dependent_frames_starts_a_cluster() {
+fn the_guideline_placement_starts_a_cluster_at_every_key_frame_after_dependent_frames() {
     let (streams, packets) = programme();
     for (webm, live) in [(false, false), (true, false), (true, true)] {
         let bytes = mux(webm, &streams, &packets, |m| {
+            guideline(m);
             delayed_audio(m);
             if live {
                 m.with_live_streaming().unwrap();
+                m.with_cluster_limits(5_000, 5_000_000).unwrap();
             }
         });
         let clusters = clusters(&bytes);
@@ -268,9 +514,10 @@ fn a_key_frame_after_dependent_frames_starts_a_cluster() {
 }
 
 #[test]
-fn the_cluster_limits_still_apply_between_key_frames() {
+fn the_cluster_limits_still_apply_between_guideline_key_frames() {
     let (streams, packets) = programme();
     let bytes = mux(false, &streams, &packets, |m| {
+        guideline(m);
         m.with_cluster_limits(500, 1 << 20).unwrap();
     });
     let clusters = clusters(&bytes);
@@ -293,23 +540,34 @@ fn switching_key_frame_clusters_off_leaves_the_limits_alone_in_charge() {
         assert!(m.key_frame_clusters());
         m.with_key_frame_clusters(false).unwrap();
         assert!(!m.key_frame_clusters());
+        assert_eq!(m.key_frame_placement(), KeyFramePlacement::Off);
     });
     // The default five-second budget: two Clusters for ten seconds.
     assert_eq!(clusters(&bytes).len(), 2);
+    // Back on is the default placement; a placement that was chosen
+    // stays.
     let mut m = MkvMuxer::new_matroska(Box::new(Sink::default()), &streams).unwrap();
+    m.with_key_frame_clusters(false).unwrap();
+    m.with_key_frame_clusters(true).unwrap();
+    assert_eq!(m.key_frame_placement(), KeyFramePlacement::Common);
+    guideline(&mut m);
+    m.with_key_frame_clusters(true).unwrap();
+    assert_eq!(m.key_frame_placement(), KeyFramePlacement::Guideline);
+    assert!(m.key_frame_clusters());
     m.write_header().unwrap();
     assert!(m.with_key_frame_clusters(true).is_err());
+    assert!(m.with_key_frame_placement(KeyFramePlacement::Off).is_err());
 }
 
 #[test]
-fn a_track_of_key_frames_only_does_not_get_a_cluster_per_frame() {
+fn a_guideline_track_of_key_frames_only_does_not_get_a_cluster_per_frame() {
     let streams = [stream(0, video("ffv1")), stream(1, audio("flac"))];
     let mut packets = Vec::new();
     for i in 0..100i64 {
         packets.push(packet(1, i * 40, Some(40), true, vec![1; 50]));
         packets.push(packet(0, i * 40, Some(40), true, vec![2; 300]));
     }
-    let bytes = mux(false, &streams, &packets, |_| {});
+    let bytes = mux(false, &streams, &packets, guideline);
     assert_eq!(clusters(&bytes).len(), 1);
 }
 
@@ -409,8 +667,9 @@ fn reordered_frames_stay_in_their_cluster_with_negative_offsets() {
 #[test]
 fn held_audio_keeps_the_timestamps_the_muxer_counts_for_it() {
     // No packet states a timestamp: each track's clock runs on the
-    // durations, also for the audio packets that wait for the next
-    // video frame before they are written.
+    // durations, also for the audio packets that wait before they are
+    // written (one under the default placement, every one since the
+    // last video frame under the guideline placement).
     let (streams, packets) = programme();
     let unstamped: Vec<Packet> = packets
         .iter()
@@ -420,13 +679,12 @@ fn held_audio_keeps_the_timestamps_the_muxer_counts_for_it() {
             p
         })
         .collect();
-    let bytes = mux(true, &streams, &unstamped, |_| {});
-    assert_eq!(clusters(&bytes).len(), 5);
-    let mut dmx = open(bytes);
-    let read = drain(&mut dmx);
-    assert_eq!(read.len(), packets.len());
-    for (r, w) in read.iter().zip(&packets) {
-        assert_eq!((r.stream_index, r.pts), (w.stream_index, w.pts));
+    for placement in [KeyFramePlacement::Common, KeyFramePlacement::Guideline] {
+        let bytes = mux(true, &streams, &unstamped, |m| {
+            m.with_key_frame_placement(placement).unwrap();
+        });
+        assert_eq!(clusters(&bytes).len(), 5);
+        assert_reads_back_in_order(bytes, &packets);
     }
 }
 
@@ -435,18 +693,19 @@ fn audio_after_the_last_video_frame_is_all_written() {
     let (streams, mut packets) = programme();
     // The video track ends after one second; the audio goes on.
     packets.retain(|p| p.stream_index == 1 || p.pts.unwrap() < 1000);
-    for live in [false, true] {
+    for (live, placement) in [
+        (false, KeyFramePlacement::Common),
+        (true, KeyFramePlacement::Common),
+        (false, KeyFramePlacement::Guideline),
+        (true, KeyFramePlacement::Guideline),
+    ] {
         let bytes = mux(false, &streams, &packets, |m| {
+            m.with_key_frame_placement(placement).unwrap();
             if live {
                 m.with_live_streaming().unwrap();
             }
         });
-        let mut dmx = open(bytes);
-        let read = drain(&mut dmx);
-        assert_eq!(read.len(), packets.len());
-        for (r, w) in read.iter().zip(&packets) {
-            assert_eq!((r.stream_index, r.pts), (w.stream_index, w.pts));
-        }
+        assert_reads_back_in_order(bytes, &packets);
     }
 }
 
@@ -511,12 +770,16 @@ fn a_long_run_of_unstamped_audio_keeps_its_clock() {
         packets.push(p);
     }
     packets.push(packet(0, 6000, Some(40), false, vec![2; 40]));
-    let bytes = mux(false, &streams, &packets, |_| {});
-    let mut dmx = open(bytes);
-    let audio: Vec<i64> = drain(&mut dmx)
-        .iter()
-        .filter(|p| p.stream_index == 1)
-        .map(|p| p.pts.unwrap())
-        .collect();
-    assert_eq!(audio, (0..300).map(|i| i * 20).collect::<Vec<i64>>());
+    for placement in [KeyFramePlacement::Guideline, KeyFramePlacement::Common] {
+        let bytes = mux(false, &streams, &packets, |m| {
+            m.with_key_frame_placement(placement).unwrap();
+        });
+        let mut dmx = open(bytes);
+        let audio: Vec<i64> = drain(&mut dmx)
+            .iter()
+            .filter(|p| p.stream_index == 1)
+            .map(|p| p.pts.unwrap())
+            .collect();
+        assert_eq!(audio, (0..300).map(|i| i * 20).collect::<Vec<i64>>());
+    }
 }
