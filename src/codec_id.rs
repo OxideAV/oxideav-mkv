@@ -847,6 +847,25 @@ pub fn waveformatex(
     Ok(out)
 }
 
+/// Whether every frame of a track of this kind is a random access point
+/// (RFC 9559 §10: "Usually, all audio and subtitle BlockGroups or
+/// SimpleBlocks are RAPs. They are independent of each other and can be
+/// played randomly"), so that its Blocks are key frames whatever a
+/// packet flag or a stored `KEY` bit says.
+///
+/// True for subtitle tracks and for audio tracks, except the audio
+/// codecs whose stream has restart points with dependent access units
+/// between them (MLP and its TrueHD extension: a decoder starts only at
+/// a major sync) — there the flag carries information and is kept.
+/// Video, data and unknown tracks keep their flags.
+pub(crate) fn every_frame_is_random_access(media_type: MediaType, codec: &str) -> bool {
+    match media_type {
+        MediaType::Subtitle => true,
+        MediaType::Audio => !matches!(codec, "truehd" | "mlp"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

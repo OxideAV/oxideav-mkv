@@ -9,6 +9,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+Files this crate writes, as strict players read them:
+
+- Audio and subtitle packets that arrive without the key-frame flag
+  were stored as non-key frames: `SimpleBlock`s with the `KEY` bit
+  clear, and `BlockGroup`s with a `ReferenceBlock`, while the `Cues`
+  pointed at them as random access points. RFC 9559 §10 makes every
+  frame of such a track a RAP ("MUST set the keyframe flag if they are
+  in a SimpleBlock or their parent BlockGroup MUST NOT contain a
+  ReferenceBlock"). They are now written as key frames whatever the
+  packet says, in every mode (file, live, front index, laced, the
+  `matroska` and `webm` registry muxers), and a caller-supplied
+  `ReferenceBlock` list is dropped on such a track. MLP and TrueHD,
+  whose streams do have dependent access units, keep their flags, and
+  their `Cues` now list key frames only.
+- The demuxer reported such Blocks as stored. Audio and subtitle
+  packets are now key frames whatever the file says (MLP / TrueHD
+  excepted), and a seek without `Cues` lands on the audio Block at the
+  target instead of an earlier one that happened to have the bit.
+- A packet whose timestamp was before the open Cluster's `Timestamp` —
+  every reordered video frame, and the first video frame after an audio
+  packet stamped a few ms later — closed the Cluster and opened a new
+  one, leaving Clusters of a single Block and Cluster timestamps that
+  went backwards. Such a Block now gets a negative offset (§10.1: the
+  offset is signed) and stays in its Cluster.
+
+### Changed
+
+- A video key frame that follows dependent frames of its track starts a
+  new Cluster, and the audio frames still sounding at its timestamp go
+  into that Cluster ahead of it (WebM container guidelines: "Key frames
+  SHOULD be placed at the beginning of clusters", "Audio blocks that
+  contain the video key frame's timecode SHOULD be in the same cluster
+  as the video key frame block"). To place the boundary the muxer holds
+  the audio packets of a file with a video track until the next video
+  packet arrives (64 at most). `MkvMuxer::with_key_frame_clusters(false)`
+  restores Clusters cut by the duration / size budgets alone.
+- A WebM file with a video track indexes video key frames only
+  (guidelines: "The Cues element SHOULD contain only video key frames";
+  RFC 9559 §22.1 allows audio to be skipped). Matroska files and
+  audio-only WebM keep the audio `CuePoint`s every 500 ms.
+- A video track whose stream parameters state a frame rate is written
+  with the matching `DefaultDuration`, unless `set_track_timing` gave
+  one.
+
 Found by reading files a black-box muxer wrote (the foreign-file matrix):
 
 - Native PCM tracks read under the wrong codec id: `A_PCM/INT/LIT`

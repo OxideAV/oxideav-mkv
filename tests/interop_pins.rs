@@ -799,8 +799,8 @@ fn a_track_the_index_does_not_list_can_be_sought() {
 fn the_index_lists_every_video_key_frame_and_audio_every_half_second() {
     let streams = [stream(0, video("ffv1")), stream(1, audio("ac3"))];
     let mut packets = Vec::new();
-    // 4 s in one Cluster: a video key frame every 400 ms, audio every
-    // 32 ms.
+    // 4 s: a video key frame every 400 ms (each starts a Cluster),
+    // audio every 32 ms.
     for ms in (0..4000).step_by(8) {
         if ms % 40 == 0 {
             packets.push(packet(0, ms, None, ms % 400 == 0, vec![1; 20]));

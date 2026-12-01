@@ -1104,9 +1104,12 @@ to register every codec the build enables.
   common case. Pairs symmetrically with `MkvDemuxer::ebml_header`.
 - Fixed-size `SeekHead` at the start of the Segment with Seek entries
   for `Info`, `Tracks`, and `Cues` - so players that pre-walk the
-  SeekHead (mpv, Chromium) jump straight to Cues without scanning. The
+  SeekHead jump straight to Cues without scanning. The
   Cues `SeekPosition` is patched in `write_trailer`; if no packets were
   written, the Cues entry is rewritten as a Void filler.
+- A video track whose `CodecParameters::frame_rate` is set is written
+  with the matching `DefaultDuration` (§5.1.4.1.13) unless
+  `set_track_timing` gave one.
 - `Info` (1 ms `TimecodeScale`), `Tracks`, rolling `Cluster`s with
   `SimpleBlock` payload, budgeted per RFC 9559 §25.1 ("no more than
   five seconds or five megabytes of content"): a new Cluster starts
@@ -1118,10 +1121,39 @@ to register every codec the build enables.
   the Section 10 signed-16-bit Block-timestamp bound; bytes floored at
   1024); `cluster_limits()` reads them back. Smaller budgets buy finer
   seek granularity and a smaller damage blast radius per broken
-  Cluster at the cost of per-Cluster overhead.
+  Cluster at the cost of per-Cluster overhead. A Block whose timestamp
+  is before its Cluster's `Timestamp` (a reordered frame, a track a few
+  ms behind another) gets a negative offset (§10.1) and stays in the
+  Cluster.
+- **Key frames start Clusters.** A video key frame that follows
+  dependent frames of its track opens a new Cluster, and the audio
+  frames still sounding at its timestamp go into that Cluster ahead of
+  it — the two WebM container guidelines a muxer is told to treat as
+  MUST ("Key frames SHOULD be placed at the beginning of clusters",
+  "Audio blocks that contain the video key frame's timecode SHOULD be
+  in the same cluster as the video key frame block"), applied to both
+  DocTypes. To place the boundary the muxer holds the audio packets of
+  a file with a video track until the next video packet arrives (64 at
+  most; a muxer dropped without its trailer writes them). The live
+  layout holds nothing — its key frames start Clusters and every packet
+  goes out as it comes. A track of key frames only starts no Cluster
+  this way; `with_key_frame_clusters(false)` leaves the budgets alone
+  in charge.
+- **Every audio and subtitle Block is a key frame** (RFC 9559 §10:
+  "Usually, all audio and subtitle BlockGroups or SimpleBlocks are
+  RAPs"; a RAP "MUST set the keyframe flag" in a `SimpleBlock` and its
+  `BlockGroup` "MUST NOT contain a ReferenceBlock"), whatever
+  `Packet::flags.keyframe` says — encoders of such codecs often leave
+  it clear, and a strict player refuses to seek in a file whose audio
+  has no key frame. MLP and TrueHD, whose streams have dependent access
+  units between restart points, keep the flag they are given. The
+  demuxer applies the same rule to what it reads.
 - `Cues` element emitted in `write_trailer` - index entries for every
-  video keyframe and every audio cluster-start, so the resulting file
-  is seekable without a second pass. Each entry carries the full
+  video key frame and, for audio, one every 500 ms at most (§22.1), so
+  the resulting file is seekable without a second pass. A WebM file
+  with a video track lists the video key frames only (guidelines: "The
+  Cues element SHOULD contain only video key frames"; §22.1 allows
+  it). Each entry carries the full
   `CueTrackPositions` sub-tree, symmetric with the demux read surface:
   `CueRelativePosition` (RFC 9559 §5.1.5.1.2.3, recommended by §22.1)
   so seek-aware readers jump straight to the indexed `SimpleBlock`
@@ -1132,8 +1164,7 @@ to register every codec the build enables.
   duration. **Subtitle tracks** follow §22.1's stronger recommendation
   ("each subtitle frame SHOULD be referenced by a CuePoint element with
   a CueDuration element"): a `MediaType::Subtitle` track is indexed once
-  per *frame* (each carrying its `CueDuration`), while audio/video keep
-  the once-per-cluster cadence.
+  per *frame* (each carrying its `CueDuration`).
 - Codec-specific fields: `CodecPrivate` normalisation for FLAC (`fLaC`
   magic prepended), Opus `CodecDelay` derived from the `OpusHead`
   pre-skip plus an 80 ms `SeekPreRoll` per the WebM spec.

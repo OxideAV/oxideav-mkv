@@ -196,15 +196,15 @@ fn the_live_layout_writes_forward_only_and_delivers_every_packet() {
 
 #[test]
 fn a_finalising_layout_needs_a_seekable_sink() {
-    // The default layout patches its SeekHead from `write_trailer`.
+    // The default layout goes back: each finished Cluster gets its size
+    // (when the next one starts — here at the second key frame), the
+    // SeekHead its Cues position from `write_trailer`.
     let streams = streams();
     let sink = Sink::new(false);
     let mut m = MkvMuxer::new_matroska(Box::new(sink), &streams).unwrap();
     m.write_header().unwrap();
-    for p in &packets() {
-        m.write_packet(p).unwrap();
-    }
-    assert!(m.write_trailer().is_err());
+    let written = packets().iter().try_for_each(|p| m.write_packet(p));
+    assert!(written.and_then(|()| m.write_trailer()).is_err());
 }
 
 #[test]

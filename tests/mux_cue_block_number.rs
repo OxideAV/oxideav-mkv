@@ -202,12 +202,14 @@ fn cue_duration_round_trips_for_video_keyframe_cues() {
 fn cue_block_number_exceeds_one_when_track_shares_cluster() {
     let (video, audio) = build_streams();
     let streams = vec![video.clone(), audio.clone()];
-    let tmp = std::env::temp_dir().join("oxideav-mkv-cue-block-shared.webm");
+    let tmp = std::env::temp_dir().join("oxideav-mkv-cue-block-shared.mkv");
 
     {
         let f = std::fs::File::create(&tmp).unwrap();
         let ws: Box<dyn WriteSeek> = Box::new(f);
-        let mut mux = oxideav_mkv::mux::open_webm(ws, &streams).unwrap();
+        // Matroska: a WebM index with a video track lists the video
+        // key frames only.
+        let mut mux = oxideav_mkv::mux::open(ws, &streams).unwrap();
         mux.write_header().unwrap();
         // Interleave within a single cluster: a video keyframe at t=0
         // (Block 1 of the cluster), then several audio frames (Blocks

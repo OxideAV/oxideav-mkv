@@ -10605,6 +10605,12 @@ impl MkvDemuxer {
         budget: &mut u32,
     ) -> Option<KeyFrameHit> {
         let mut best: Option<KeyFrameHit> = None;
+        // A track whose every frame is a RAP (§10): each of its Blocks
+        // is a key frame whatever its flags say.
+        let every_frame_rap = self
+            .track_index_by_number
+            .get(&track)
+            .is_some_and(|&i| self.every_frame_is_rap(i));
         // (body_start, body_end, timecode, unknown_size) of the Cluster
         // the walk is in.
         let mut cluster: Option<(u64, u64, i64, bool)> = match self.cluster_state {
@@ -10740,7 +10746,7 @@ impl MkvDemuxer {
                 if ts > limit && !first {
                     return None;
                 }
-                if key {
+                if key || every_frame_rap {
                     *best = Some(KeyFrameHit {
                         offset: pos,
                         body_start,
@@ -14180,6 +14186,17 @@ impl MkvDemuxer {
         }))
     }
 
+    /// Whether every frame of this stream is a random access point —
+    /// see [`crate::codec_id::every_frame_is_random_access`].
+    fn every_frame_is_rap(&self, stream_idx: u32) -> bool {
+        self.streams.get(stream_idx as usize).is_some_and(|s| {
+            crate::codec_id::every_frame_is_random_access(
+                s.params.media_type,
+                s.params.codec_id.as_str(),
+            )
+        })
+    }
+
     /// Whether Blocks of this stream are read at all — see
     /// [`Demuxer::set_active_streams`].
     fn stream_wanted(&self, stream_idx: u32) -> bool {
@@ -14212,7 +14229,10 @@ impl MkvDemuxer {
         // such bit; its caller passes `default_keyframe` (cleared by a
         // `ReferenceBlock`).
         let lacing = (flags >> 1) & 0x03;
-        let keyframe = flags & 0x80 != 0 || default_keyframe;
+        // On a track whose every frame is a random access point (§10:
+        // audio and subtitles) the packet is a key frame whatever the
+        // file says — writers exist that leave the bit clear there.
+        let keyframe = flags & 0x80 != 0 || default_keyframe || self.every_frame_is_rap(stream_idx);
 
         // An unlaced Block is one frame: the data read from the input is
         // the packet payload as it is, never copied again.

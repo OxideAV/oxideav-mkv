@@ -69,6 +69,20 @@ pub fn open_webm(output: Box<dyn WriteSeek>, streams: &[StreamInfo]) -> Result<B
 /// 9559 §22.1: "once every 500 milliseconds at most").
 const AUDIO_CUE_SPACING_MS: i64 = 500;
 
+/// Most audio packets held back at once while the muxer waits to learn
+/// where a Cluster boundary goes (see
+/// [`MkvMuxer::with_key_frame_clusters`]).
+const MAX_HELD_AUDIO: usize = 64;
+
+/// An audio packet waiting in [`MkvMuxer::with_key_frame_clusters`]'s
+/// queue, with the `BlockGroup` children it is to be written with and
+/// the time its Block ends (ms on the Segment timeline).
+struct HeldPacket {
+    packet: Packet,
+    group: Option<BlockGroupOptions>,
+    end_ms: i64,
+}
+
 /// The EBML unknown-size marker in its 8-octet form (RFC 8794 §6.2: all
 /// VINT_DATA bits set). Readers in the field recognise this width; the
 /// 1-octet `0xFF` is refused by at least one widely used player.
@@ -742,6 +756,24 @@ pub struct MkvMuxer {
     /// reset whenever a new cluster opens. Keeps us from emitting a Cue
     /// for every keyframe in a cluster when the first is enough.
     cue_seen_in_cluster: Vec<bool>,
+    /// Per-stream: the open Cluster holds a Block of this video track
+    /// that is not a key frame. The next key frame of the track then
+    /// starts a new Cluster (see [`MkvMuxer::with_key_frame_clusters`]).
+    dependent_in_cluster: Vec<bool>,
+    /// The file has a video track.
+    has_video: bool,
+    /// Whether a video key frame that follows dependent frames starts a
+    /// new Cluster — [`MkvMuxer::with_key_frame_clusters`].
+    key_frame_clusters: bool,
+    /// The next Block written starts a new Cluster whatever the limits
+    /// say (set when a key frame is about to open one).
+    force_new_cluster: bool,
+    /// Audio packets not written yet, in arrival order: they wait for
+    /// the next non-audio packet, which may be a video key frame that
+    /// starts a new Cluster — the audio frames that are still sounding
+    /// at the key frame's timestamp then go into that Cluster, ahead of
+    /// the key frame. Empty unless the file has a video track.
+    held_audio: Vec<HeldPacket>,
     /// Block timestamp (ms) of each stream's last CuePoint.
     last_cue_ms: Vec<Option<i64>>,
     /// Number of `Block` / `SimpleBlock` elements written to the currently
@@ -3425,6 +3457,13 @@ impl MkvMuxer {
             cluster_size_abs: None,
             cues: Vec::new(),
             cue_seen_in_cluster: vec![false; n],
+            dependent_in_cluster: vec![false; n],
+            has_video: streams
+                .iter()
+                .any(|s| s.params.media_type == MediaType::Video),
+            key_frame_clusters: true,
+            force_new_cluster: false,
+            held_audio: Vec::new(),
             last_cue_ms: vec![None; n],
             cluster_block_count: 0,
             seek_cues_entry_offset: 0,
@@ -3524,6 +3563,44 @@ impl MkvMuxer {
         }
         self.cluster_position_hints = true;
         Ok(self)
+    }
+
+    /// Choose whether video key frames start Clusters. On (the default):
+    /// a key frame of a video track that follows dependent frames of
+    /// that track in the open Cluster starts a new Cluster, so that a
+    /// reader sent to the key frame by the Cues, or scanning Cluster
+    /// starts, finds it at the head of its Cluster (WebM container
+    /// guidelines, muxer section: "Key frames SHOULD be placed at the
+    /// beginning of clusters"). The audio frames still sounding at the
+    /// key frame's timestamp go into the new Cluster ahead of it (same
+    /// section: "Audio blocks that contain the video key frame's
+    /// timecode SHOULD be in the same cluster as the video key frame
+    /// block"); to place that boundary the muxer holds each audio
+    /// packet of a file that has a video track until the next packet
+    /// of another kind arrives (64 packets at most; a muxer dropped
+    /// without its trailer writes them). The live layout
+    /// ([`MkvMuxer::with_live_streaming`]) holds nothing: its key
+    /// frames start Clusters and every packet goes out as it comes.
+    ///
+    /// A track made of key frames only starts no Cluster this way, and
+    /// the [`MkvMuxer::with_cluster_limits`] budgets apply on top in
+    /// every case. Off: only the budgets decide, and every packet is
+    /// written as it arrives.
+    ///
+    /// Must be called before [`Muxer::write_header`].
+    pub fn with_key_frame_clusters(&mut self, on: bool) -> Result<&mut Self> {
+        if self.header_written {
+            return Err(Error::other(
+                "MKV muxer: with_key_frame_clusters called after write_header",
+            ));
+        }
+        self.key_frame_clusters = on;
+        Ok(self)
+    }
+
+    /// Read-only accessor for [`MkvMuxer::with_key_frame_clusters`].
+    pub fn key_frame_clusters(&self) -> bool {
+        self.key_frame_clusters
     }
 
     /// Read-only accessor: `true` when
@@ -6196,6 +6273,7 @@ impl MkvMuxer {
                 "MKV muxer: write_live_tags requires with_live_streaming (RFC 9559 §23.2)",
             ));
         }
+        self.flush_held()?;
         for tag in tags {
             if tag.simple_tags.is_empty() {
                 return Err(Error::invalid(
@@ -6616,6 +6694,31 @@ impl Muxer for MkvMuxer {
                  chapters — EditionEntry requires at least one ChapterAtom; queue chapters \
                  first via add_chapter / add_chapter_full",
             ));
+        }
+        // A video track whose stream parameters state a constant frame
+        // rate gets the matching `DefaultDuration` (RFC 9559
+        // §5.1.4.1.13: "Number of nanoseconds per frame"), unless the
+        // caller set one through `set_track_timing`.
+        for (i, s) in self.streams.iter().enumerate() {
+            if s.params.media_type != MediaType::Video
+                || self.track_timing[i].is_some_and(|t| t.default_duration.is_some())
+            {
+                continue;
+            }
+            let Some(rate) = s.params.frame_rate else {
+                continue;
+            };
+            if rate.num <= 0 || rate.den <= 0 {
+                continue;
+            }
+            let ns = (rate.den as u128 * 1_000_000_000 + rate.num as u128 / 2) / rate.num as u128;
+            if let Ok(ns) = u64::try_from(ns)
+                && ns > 0
+            {
+                let mut timing = self.track_timing[i].unwrap_or_default();
+                timing.default_duration = Some(ns);
+                self.track_timing[i] = Some(timing);
+            }
         }
         // Anchor so segment_data_start is an absolute file offset even when
         // the output stream already has bytes before us.
@@ -7803,6 +7906,7 @@ impl Muxer for MkvMuxer {
         if self.trailer_written {
             return Ok(());
         }
+        self.flush_held()?;
         // Flush any in-flight lace buffers before the last Cluster is
         // sealed by the Cues element — otherwise the buffered frames
         // would be silently dropped.
@@ -7862,6 +7966,16 @@ impl Muxer for MkvMuxer {
     }
 }
 
+impl Drop for MkvMuxer {
+    /// A muxer dropped without `write_trailer` (a capture that was cut)
+    /// still writes the audio packets it was holding.
+    fn drop(&mut self) {
+        if self.header_written && !self.trailer_written {
+            let _ = self.flush_held();
+        }
+    }
+}
+
 impl MkvMuxer {
     /// Shared body of [`Muxer::write_packet`] and
     /// [`MkvMuxer::write_packet_with_additions`]. When `additions` is
@@ -7888,6 +8002,131 @@ impl MkvMuxer {
                 stream_idx
             )));
         }
+        if !self.key_frame_clusters || !self.has_video {
+            return self.write_block(packet, group);
+        }
+        let media_type = self.streams[stream_idx].params.media_type;
+        // A live stream hands each packet on as it comes (§23.2): the
+        // key frame still starts its Cluster, the audio is not held.
+        if media_type == MediaType::Audio && !self.live_streaming {
+            return self.hold_audio(stream_idx, packet, group);
+        }
+        // A key frame after dependent frames of its track: the Cluster
+        // boundary goes before the first held audio frame that is still
+        // sounding at the key frame's timestamp (or starts after it).
+        if media_type == MediaType::Video
+            && packet.flags.keyframe
+            && self.cluster_open
+            && self.dependent_in_cluster[stream_idx]
+        {
+            let (key_ms, _) = self.block_span_ms(stream_idx, packet);
+            let split = self
+                .held_audio
+                .iter()
+                .position(|h| h.end_ms > key_ms)
+                .unwrap_or(self.held_audio.len());
+            self.write_held(split)?;
+            self.force_new_cluster = true;
+        }
+        self.flush_held()?;
+        self.write_block(packet, group)
+    }
+
+    /// Where the Block of `packet` will sit on the Segment timeline, in
+    /// ms: its timestamp and its end. Reads the muxer's state without
+    /// changing it.
+    fn block_span_ms(&self, stream_idx: usize, packet: &Packet) -> (i64, i64) {
+        let tb = self.streams[stream_idx].time_base;
+        let pts = packet.pts.unwrap_or(self.stream_pts[stream_idx]);
+        let delay = if self.timestamps_as_written {
+            0
+        } else {
+            self.codec_delay_ms[stream_idx]
+        };
+        let start = pts_to_ms(pts, tb).saturating_add(delay);
+        let duration = self
+            .packet_duration(stream_idx, packet)
+            .map(|d| pts_to_ms(d, tb).max(0))
+            .unwrap_or(0);
+        (start, start.saturating_add(duration))
+    }
+
+    /// The packet's duration in the stream time base: its own, or for
+    /// an Opus packet that states none the one its TOC implies (48 kHz
+    /// samples, converted).
+    fn packet_duration(&self, stream_idx: usize, packet: &Packet) -> Option<i64> {
+        packet.duration.or_else(|| {
+            if self.streams[stream_idx].params.codec_id.as_str() != "opus" {
+                return None;
+            }
+            let samples = opus_packet_duration_samples(&packet.data)? as i128;
+            let tb = self.streams[stream_idx].time_base.as_rational();
+            if tb.num <= 0 || tb.den <= 0 {
+                return None;
+            }
+            i64::try_from(samples * tb.den as i128 / (48_000 * tb.num as i128)).ok()
+        })
+    }
+
+    /// Keep an audio packet back until the next packet of another kind
+    /// says where the Cluster boundary goes. The queue is bounded: past
+    /// [`MAX_HELD_AUDIO`] the oldest packet is written (a stretch
+    /// without video).
+    fn hold_audio(
+        &mut self,
+        stream_idx: usize,
+        packet: &Packet,
+        group: Option<&BlockGroupOptions>,
+    ) -> Result<()> {
+        let (_, end_ms) = self.block_span_ms(stream_idx, packet);
+        self.write_held((self.held_audio.len() + 1).saturating_sub(MAX_HELD_AUDIO))?;
+        // The timestamp the packet has now: the running counter it
+        // would be given moves on with the packets written before it.
+        let mut packet = packet.clone();
+        let pts = packet.pts.unwrap_or(self.stream_pts[stream_idx]);
+        packet.pts = Some(pts);
+        self.stream_pts[stream_idx] =
+            pts.saturating_add(self.packet_duration(stream_idx, &packet).unwrap_or(0));
+        self.held_audio.push(HeldPacket {
+            packet,
+            group: group.cloned(),
+            end_ms,
+        });
+        Ok(())
+    }
+
+    /// Write the first `count` held audio packets.
+    fn write_held(&mut self, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let rest = self.held_audio.split_off(count.min(self.held_audio.len()));
+        let ready = std::mem::replace(&mut self.held_audio, rest);
+        for h in &ready {
+            self.write_block(&h.packet, h.group.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Whether audio Blocks get CuePoints. Not in a WebM file that has
+    /// a video track: its index holds video key frames only (WebM
+    /// container guidelines, muxer section: "The Cues element SHOULD
+    /// contain only video key frames, to decrease the size of the file
+    /// header"; RFC 9559 §22.1: "References to audio tracks MAY be
+    /// skipped in CuePoint elements if a video track is present").
+    fn audio_is_indexed(&self) -> bool {
+        !(self.doc_type == DocType::Webm && self.has_video)
+    }
+
+    /// Write every held audio packet.
+    fn flush_held(&mut self) -> Result<()> {
+        self.write_held(self.held_audio.len())
+    }
+
+    /// Turn one packet into a Block of the open Cluster (or of a new
+    /// one), now.
+    fn write_block(&mut self, packet: &Packet, group: Option<&BlockGroupOptions>) -> Result<()> {
+        let stream_idx = packet.stream_index as usize;
         // `A_AAC`: a frame is one bare access unit (the configuration is
         // in CodecPrivate) — drop an ADTS transport header if present.
         let stripped;
@@ -7919,24 +8158,25 @@ impl MkvMuxer {
         let track_number = self.track_numbers[stream_idx];
         let stream_time_base = self.streams[stream_idx].time_base;
         let media_type = self.streams[stream_idx].params.media_type;
-        let is_opus = self.streams[stream_idx].params.codec_id.as_str() == "opus";
+        // RFC 9559 §10 ("Usually, all audio and subtitle BlockGroups or
+        // SimpleBlocks are RAPs ... Frames that are RAPs MUST set the
+        // keyframe flag if they are in a SimpleBlock or their parent
+        // BlockGroup MUST NOT contain a ReferenceBlock"): on a track
+        // whose every frame decodes on its own, the Block is a key frame
+        // whatever the packet's flag says — encoders of such codecs
+        // often leave it clear.
+        let key = packet.flags.keyframe
+            || codec_id::every_frame_is_random_access(
+                media_type,
+                self.streams[stream_idx].params.codec_id.as_str(),
+            );
 
         // Effective per-packet pts. If the source set one, use it; otherwise
         // derive from accumulated stream_pts and codec-specific durations.
         // The packet's own duration, in the stream time base; an Opus
         // packet that states none gets the one its TOC implies (48 kHz
         // samples, converted).
-        let derived_duration: Option<i64> = packet.duration.or_else(|| {
-            if !is_opus {
-                return None;
-            }
-            let samples = opus_packet_duration_samples(&packet.data)? as i128;
-            let tb = stream_time_base.as_rational();
-            if tb.num <= 0 || tb.den <= 0 {
-                return None;
-            }
-            i64::try_from(samples * tb.den as i128 / (48_000 * tb.num as i128)).ok()
-        });
+        let derived_duration: Option<i64> = self.packet_duration(stream_idx, packet);
         let effective_pts = match packet.pts {
             Some(v) => v,
             None => self.stream_pts[stream_idx],
@@ -8009,15 +8249,18 @@ impl MkvMuxer {
             }
         }
 
-        // Decide whether to start a new cluster: the RFC 9559 §25.1
-        // duration + byte budgets, the signed-16-bit Block-timestamp
-        // relative bound, and a backward pts (which cannot be expressed
-        // as a positive offset from the open Cluster's Timestamp).
+        // Decide whether to start a new cluster: a key frame that asked
+        // for one, the RFC 9559 §25.1 duration + byte budgets, and the
+        // signed-16-bit Block-timestamp bound on either side (a Block
+        // before the Cluster's Timestamp — a reordered frame, a track
+        // a few ms behind another — has a negative offset, §10.1).
         let needs_new_cluster = !self.cluster_open
+            || self.force_new_cluster
             || pts_ms - self.cluster_timecode_ms > self.cluster_max_ms
             || pts_ms - self.cluster_timecode_ms > i16::MAX as i64
-            || pts_ms - self.cluster_timecode_ms < 0
+            || pts_ms - self.cluster_timecode_ms < i16::MIN as i64
             || self.cluster_bytes >= self.cluster_max_bytes;
+        self.force_new_cluster = false;
         if needs_new_cluster {
             // Flush the in-flight lace on the SAME track before
             // moving to a new cluster — its frames belong to the
@@ -8057,21 +8300,29 @@ impl MkvMuxer {
         // computed inside `flush_lace`.
         let pre_block_pos = self.output.stream_position().unwrap_or(0);
         let pre_block_rel = pre_block_pos.saturating_sub(self.cluster_body_start_abs);
-        let is_subtitle = media_type == MediaType::Subtitle;
         // Subtitle tracks index every frame; others index only once per
         // cluster (gated by `cue_seen_in_cluster`).
         // RFC 9559 §22.1: every key frame of a video track and every
         // subtitle frame SHOULD have a CuePoint; audio is referenced
-        // "once every 500 milliseconds at most" — here the first Block
-        // of the track in each Cluster, and any Block half a second or
-        // more after the track's last CuePoint.
-        let dedup_allows = is_subtitle
-            || media_type == MediaType::Video
-            || !self.cue_seen_in_cluster[stream_idx]
-            || self.last_cue_ms[stream_idx].is_none_or(|t| pts_ms - t >= AUDIO_CUE_SPACING_MS);
+        // "once every 500 milliseconds at most" — the track's first
+        // Block, then any Block half a second or more after the
+        // track's last CuePoint, wherever the Clusters are cut.
+        let dedup_allows = match media_type {
+            MediaType::Subtitle | MediaType::Video => true,
+            MediaType::Audio => {
+                self.audio_is_indexed()
+                    && self.last_cue_ms[stream_idx]
+                        .is_none_or(|t| pts_ms - t >= AUDIO_CUE_SPACING_MS)
+            }
+            _ => {
+                !self.cue_seen_in_cluster[stream_idx]
+                    || self.last_cue_ms[stream_idx]
+                        .is_none_or(|t| pts_ms - t >= AUDIO_CUE_SPACING_MS)
+            }
+        };
         if dedup_allows {
             let indexable = match media_type {
-                MediaType::Video => packet.flags.keyframe,
+                MediaType::Video | MediaType::Audio => key,
                 _ => true,
             };
             // Written right here: every Block outside the lacing buffer
@@ -8124,9 +8375,18 @@ impl MkvMuxer {
             // most recently written Block on the same track (`0` when none
             // exists — "cannot be decoded on its own, but the necessary
             // reference Block(s) is unknown"), and a keyframe writes none.
-            let reference_blocks: Vec<i64> = if !opts.reference_blocks.is_empty() {
+            let every_frame_rap = codec_id::every_frame_is_random_access(
+                media_type,
+                self.streams[stream_idx].params.codec_id.as_str(),
+            );
+            let reference_blocks: Vec<i64> = if every_frame_rap {
+                // §10: a RAP's BlockGroup "MUST NOT contain a
+                // ReferenceBlock" — also when the caller hands one over
+                // (a list copied from a file that had it wrong).
+                Vec::new()
+            } else if !opts.reference_blocks.is_empty() {
                 opts.reference_blocks.clone()
-            } else if packet.flags.keyframe {
+            } else if key {
                 Vec::new()
             } else {
                 vec![
@@ -8173,7 +8433,7 @@ impl MkvMuxer {
                 &mut head,
                 track_number,
                 timecode_offset as i16,
-                packet.flags.keyframe,
+                key,
                 packet.data.len(),
             );
             self.output.write_all(&head[..head_len])?;
@@ -8193,7 +8453,7 @@ impl MkvMuxer {
             let block_bytes = build_simple_block(
                 track_number,
                 timecode_offset as i16,
-                packet.flags.keyframe,
+                key,
                 LacingMode::None,
                 std::slice::from_ref(&packet.data),
             );
@@ -8204,7 +8464,10 @@ impl MkvMuxer {
             let duration_ms = derived_duration
                 .map(|d| pts_to_ms(d, stream_time_base))
                 .filter(|d| *d > 0);
-            self.append_to_lace(stream_idx, timecode_offset as i16, duration_ms, packet)?;
+            self.append_to_lace(stream_idx, timecode_offset as i16, duration_ms, key, packet)?;
+        }
+        if media_type == MediaType::Video && !key {
+            self.dependent_in_cluster[stream_idx] = true;
         }
         // Remember this Block's timestamp so a later non-keyframe
         // BlockGroup on the same track can derive its ReferenceBlock
@@ -8500,6 +8763,9 @@ impl MkvMuxer {
         for s in self.cue_seen_in_cluster.iter_mut() {
             *s = false;
         }
+        for s in self.dependent_in_cluster.iter_mut() {
+            *s = false;
+        }
         self.cluster_block_count = 0;
         self.cluster_bytes = 0;
         Ok(())
@@ -8659,6 +8925,7 @@ impl MkvMuxer {
         stream_idx: usize,
         timecode_offset: i16,
         duration_ms: Option<i64>,
+        key: bool,
         packet: &Packet,
     ) -> Result<()> {
         // Where a reader will place this frame if it joins the pending
@@ -8677,7 +8944,7 @@ impl MkvMuxer {
         if default_ns.is_none_or(|ns| ns == 0 || !ns.is_multiple_of(1_000_000)) {
             self.flush_lace(stream_idx)?;
             self.lace_pending[stream_idx].first_timecode_offset = timecode_offset;
-            self.lace_pending[stream_idx].keyframe = packet.flags.keyframe;
+            self.lace_pending[stream_idx].keyframe = key;
             self.lace_pending[stream_idx].next_offset = None;
             self.lace_pending[stream_idx]
                 .frames
@@ -8710,7 +8977,7 @@ impl MkvMuxer {
                 false
             } else {
                 misplaced
-                    || buf.keyframe != packet.flags.keyframe
+                    || buf.keyframe != key
                     || buf.frames.len() >= MAX_FRAMES_PER_LACE
                     || (self.lacing_mode == LacingMode::FixedSize
                         && buf.frames[0].len() != packet.data.len())
@@ -8722,7 +8989,7 @@ impl MkvMuxer {
         let buf = &mut self.lace_pending[stream_idx];
         if buf.frames.is_empty() {
             buf.first_timecode_offset = timecode_offset;
-            buf.keyframe = packet.flags.keyframe;
+            buf.keyframe = key;
         }
         buf.next_offset = duration_ms.map(|d| timecode_offset as i64 + d);
         buf.frames.push(packet.data.clone());
@@ -8753,9 +9020,12 @@ impl MkvMuxer {
         // (cluster, track). The block lands at the current file
         // position; `CueRelativePosition` (RFC 9559 §5.1.5.1.2.3) is
         // measured from `cluster_body_start_abs` — see `start_cluster`.
-        if !self.cue_seen_in_cluster[stream_idx] {
+        let lace_ms = self.cluster_timecode_ms + tc_offset as i64;
+        if self.audio_is_indexed()
+            && self.last_cue_ms[stream_idx].is_none_or(|t| lace_ms - t >= AUDIO_CUE_SPACING_MS)
+        {
             let indexable = match media_type {
-                MediaType::Video => keyframe,
+                MediaType::Video | MediaType::Audio => keyframe,
                 _ => true,
             };
             if indexable {
