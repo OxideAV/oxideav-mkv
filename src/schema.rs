@@ -5248,7 +5248,7 @@ pub struct SchemaReport {
     pub informational: u64,
     /// Every finding in document order, capped at 4096 entries.
     pub findings: Vec<SchemaFinding>,
-    /// `true` when more findings occurred than [`findings`]
+    /// `true` when more findings occurred than `findings`
     /// (SchemaReport::findings) records.
     pub findings_truncated: bool,
     /// First structurally-unwalkable byte (torn header, child

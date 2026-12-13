@@ -217,7 +217,7 @@ impl DocType {
 
 /// Opt-in block-lacing mode for the muxer (RFC 9559 §5.1.4.5.5,
 /// §10.3). When enabled, the muxer aggregates small consecutive
-/// same-track frames into a single laced [`SimpleBlock`] instead of
+/// same-track frames into a single laced `SimpleBlock` instead of
 /// emitting one Block per packet. Default is [`LacingMode::None`] —
 /// every packet still becomes a standalone SimpleBlock, matching the
 /// pre-lacing-on-write behaviour.
@@ -3326,7 +3326,7 @@ impl BlockGroupOptions {
 ///
 /// * [`combine_planes`](Self::combine_planes) — `TrackCombinePlanes`
 ///   (§5.1.4.1.30.1), the list of video plane tracks (each tagged with a
-///   [`TrackPlaneType`](crate::demux::TrackPlaneType)) merged into one
+///   [`TrackPlaneType`]) merged into one
 ///   stereoscopic 3D track.
 /// * [`join_tracks`](Self::join_tracks) — `TrackJoinBlocks`
 ///   (§5.1.4.1.30.5), the list of tracks whose Blocks are joined into a
@@ -4579,7 +4579,7 @@ impl MkvMuxer {
     ///   Non-video tracks have no `Video` master, so the element has no
     ///   on-disk home and the call is rejected.
     ///
-    /// [`StereoMode::Other(v)`] round-trips its wrapped value verbatim, so
+    /// [`StereoMode::Other(v)`](crate::demux::StereoMode::Other) round-trips its wrapped value verbatim, so
     /// a caller copying a value from another file's
     /// `MkvDemuxer::video_stereo_mode(...)` (including forward-compat values
     /// registered in §27.7 after RFC 9559) gets a byte-faithful copy.
@@ -4643,7 +4643,7 @@ impl MkvMuxer {
     /// [`MkvMuxer::set_video_stereo_mode`]) or `TrackOperation`. This setter
     /// exists only so a faithful re-mux of a Matroska v2 / libmatroska-bug
     /// source can round-trip the element the demuxer surfaced through
-    /// [`MkvDemuxer::video_old_stereo_mode`]. Omitting the call (the default)
+    /// [`MkvDemuxer::video_old_stereo_mode`](crate::demux::MkvDemuxer::video_old_stereo_mode). Omitting the call (the default)
     /// keeps the element off-disk — the correct behaviour for every modern
     /// file. The two value spaces are incompatible (Table 7 vs Table 5), so
     /// this never mixes with `set_video_stereo_mode`; a caller copying a
@@ -4656,7 +4656,7 @@ impl MkvMuxer {
     /// * The target stream's [`MediaType`] must be [`MediaType::Video`].
     ///   Non-video tracks have no `Video` master and the call is rejected.
     ///
-    /// [`OldStereoMode::Other(v)`] round-trips its wrapped value verbatim.
+    /// [`OldStereoMode::Other(v)`](crate::demux::OldStereoMode::Other) round-trips its wrapped value verbatim.
     /// Calling this twice on the same `stream_index` overwrites the previously
     /// queued value. Returns a mutable reference back so calls can chain
     /// builder-style.
@@ -4709,7 +4709,7 @@ impl MkvMuxer {
     ///
     /// Note that §5.1.4.1.28.4 itself warns that values outside `0` / `1`
     /// "SHOULD NOT be used, as the behavior of known implementations is
-    /// different". [`AlphaMode::Other(v)`] is still accepted (and round-trips
+    /// different". [`AlphaMode::Other(v)`](crate::demux::AlphaMode::Other) is still accepted (and round-trips
     /// verbatim) for forward-compatibility with the §27.8 registry — the
     /// caller is responsible for knowing whether the consuming decoder
     /// understands the value.
@@ -5002,7 +5002,7 @@ impl MkvMuxer {
     /// This is the symmetric inverse of the demux-side
     /// [`MkvDemuxer::content_encodings`](crate::demux::MkvDemuxer::content_encodings)
     /// accessor: the muxer takes the same
-    /// [`ContentEncodings`](crate::demux::ContentEncodings) record the
+    /// [`ContentEncodings`] record the
     /// demuxer produces and serialises it back element-for-element, so a
     /// mux→demux pipeline round-trips the whole chain.
     ///
@@ -5186,7 +5186,7 @@ impl MkvMuxer {
     ///   Setting it to `Pixels` (the spec default) is treated as "omit
     ///   the element" so a downstream re-mux of a file that did not
     ///   carry an explicit `DisplayUnit` stays byte-faithful to the
-    ///   common case. [`DisplayUnit::Other(v)`] round-trips its wrapped
+    ///   common case. [`DisplayUnit::Other(v)`](crate::demux::DisplayUnit::Other) round-trips its wrapped
     ///   value verbatim for §27.9 forward-compat.
     ///
     /// Calling this twice on the same `stream_index` overwrites the
@@ -6684,7 +6684,7 @@ impl MkvMuxer {
     /// after `DocTypeReadVersion`.
     ///
     /// The setter takes the **same** demux-side [`DocTypeExtension`] record
-    /// [`MkvDemuxer::ebml_header`] surfaces, so a header→header copy of a file
+    /// [`MkvDemuxer::ebml_header`](crate::demux::MkvDemuxer::ebml_header) surfaces, so a header→header copy of a file
     /// declaring extensions round-trips them verbatim. Calling with an empty
     /// slice clears any previously-queued extensions; repeated calls are
     /// last-write-wins.

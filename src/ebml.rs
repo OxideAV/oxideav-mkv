@@ -247,7 +247,7 @@ pub fn skip<R: Seek + ?Sized>(r: &mut R, n: u64) -> Result<()> {
 /// Compute the IEEE CRC-32 of `data`, as required by the EBML `CRC-32`
 /// element (RFC 8794 §11.3.1).
 ///
-/// The spec mandates "the IEEE-CRC-32 algorithm as used in the [ISO3309]
+/// The spec mandates "the IEEE-CRC-32 algorithm as used in the \[ISO3309\]
 /// standard and in Section 8.1.1.6.2 of [ITU.V42], with initial value of
 /// 0xFFFFFFFF" and that "the CRC value MUST be computed on a little-endian
 /// bytestream and MUST use little-endian storage." That is the reflected

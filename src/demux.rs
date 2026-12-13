@@ -2663,7 +2663,7 @@ pub struct ChapterTranslate {
 }
 
 /// One `Segment\Tracks\TrackEntry\TrackTranslate` master (RFC 9559
-/// §5.1.4.1.27): the mapping between a [`TrackEntry`] and the track value a
+/// §5.1.4.1.27): the mapping between a `TrackEntry` and the track value a
 /// Chapter Codec addresses. A Chapter Codec (DVD-menu, Matroska Script) may
 /// need to reference a specific track but does not know how Matroska
 /// identifies tracks; this mapping lets a file be remuxed (acquiring new
@@ -4258,7 +4258,7 @@ impl TrackPlaneType {
 
 /// A reference to a track from within a [`TrackOperation`], keyed by
 /// `TrackUID`. The `stream_index` is the resolved 0-indexed position in
-/// [`Demuxer::streams`](oxideav_core::Demuxer::streams) when the UID
+/// [`Demuxer::streams`] when the UID
 /// matches a track in the same Segment, or `None` for a dangling
 /// reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -5237,7 +5237,7 @@ impl TrackTiming {
 /// * `Language` (§5.1.4.1.19) — the track language in Matroska form
 ///   (ISO 639-2). Spec default `"eng"`.
 /// * `LanguageBCP47` (§5.1.4.1.20, `minver: 4`) — the track language in
-///   [RFC5646] (BCP-47) form. When present it supersedes `Language`
+///   [RFC 5646](https://www.rfc-editor.org/rfc/rfc5646) (BCP-47) form. When present it supersedes `Language`
 ///   ("any Language elements ... MUST be ignored"); the
 ///   [`language`](Self::language) accessor honours that precedence, while
 ///   [`language_matroska`](Self::language_matroska) /
@@ -5306,7 +5306,7 @@ impl TrackIdentity {
     }
 
     /// `LanguageBCP47` (RFC 9559 §5.1.4.1.20) exactly as it appeared on disk,
-    /// in [RFC5646] (BCP-47) form. `None` when the element was absent.
+    /// in [RFC 5646](https://www.rfc-editor.org/rfc/rfc5646) (BCP-47) form. `None` when the element was absent.
     pub fn language_bcp47(&self) -> Option<&str> {
         self.language_bcp47.as_deref()
     }
@@ -5833,7 +5833,7 @@ impl StereoMode {
 }
 
 /// `OldStereoMode` (RFC 9559 §5.1.4.1.28.5, Table 7): the legacy, "bogus"
-/// stereo-3D mode value that [libmatroska] prior to 0.9.0 wrote at the wrong
+/// stereo-3D mode value that \[libmatroska\] prior to 0.9.0 wrote at the wrong
 /// Element ID (`0x53B9`) with an incompatible value space. §18.10 records the
 /// bug; the spec marks the element `maxver: 2` and says a Writer MUST NOT use
 /// it, but a Reader MAY support legacy files by reading it.

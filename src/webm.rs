@@ -454,14 +454,14 @@ pub struct WebmConformanceReport {
     /// Occurrences of elements the guidelines table does not list.
     pub unlisted: u64,
     /// Every `Unsupported` / `Deprecated` occurrence, in document order,
-    /// capped at [`MAX_FINDINGS`] entries.
+    /// capped at `MAX_FINDINGS` entries.
     pub findings: Vec<WebmFinding>,
-    /// `true` when more findings occurred than [`findings`]
+    /// `true` when more findings occurred than `findings`
     /// (WebmConformanceReport::findings) records — the counters above
     /// still include them.
     pub findings_truncated: bool,
     /// The distinct `Unlisted` element IDs seen, in first-encounter order
-    /// (informational; capped at [`MAX_FINDINGS`] entries).
+    /// (informational; capped at `MAX_FINDINGS` entries).
     pub unlisted_ids: Vec<u32>,
     /// The absolute offset of the first structural inconsistency the walk
     /// could not interpret (a child element overrunning its parent's
@@ -497,7 +497,7 @@ impl WebmConformanceReport {
 /// The scan is a pure structural walk (headers + master descent; leaf
 /// bodies are skipped, never allocated), so it runs in O(file size) with
 /// O(depth) memory and is safe on hostile input: allocation is bounded,
-/// nesting is capped at [`MAX_DEPTH`], and every step moves the reader
+/// nesting is capped at `MAX_DEPTH`, and every step moves the reader
 /// forward. Damage does not error the scan — the walk stops at the first
 /// structurally-unwalkable byte and reports it via
 /// [`WebmConformanceReport::scan_stopped_at`].

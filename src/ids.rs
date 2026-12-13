@@ -157,7 +157,7 @@ pub const FLAG_COMMENTARY: u32 = 0x55AF;
 pub const NAME: u32 = 0x536E;
 pub const LANGUAGE: u32 = 0x22B59C;
 /// `LanguageBCP47` (RFC 9559 §5.1.4.1.20, `minver: 4`). The track's language
-/// in [RFC5646] (BCP-47) form. When present, any `Language` element in the
+/// in [RFC 5646](https://www.rfc-editor.org/rfc/rfc5646) (BCP-47) form. When present, any `Language` element in the
 /// same `TrackEntry` MUST be ignored.
 pub const LANGUAGE_BCP47: u32 = 0x22B59D;
 pub const CODEC_ID: u32 = 0x86;
