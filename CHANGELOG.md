@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `CodecParameters::geometry` filled from the crop, display size, interlacing and projection roll elements
+
 ## [0.0.13](https://github.com/OxideAV/oxideav-mkv/compare/v0.0.12...v0.0.13) - 2026-12-13
 
 ### Other

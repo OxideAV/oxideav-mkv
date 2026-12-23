@@ -19,7 +19,8 @@
 
 use std::io::Cursor;
 
-use oxideav_core::{Demuxer, ReadSeek};
+use oxideav_core::geometry::FieldOrder;
+use oxideav_core::{CodecParameters, Demuxer, Rational, ReadSeek};
 use oxideav_mkv::demux::DisplayUnit;
 use oxideav_mkv::ebml::{write_element_id, write_vint};
 use oxideav_mkv::ids;
@@ -393,4 +394,125 @@ fn underflowing_derivation_returns_none() {
     assert_eq!(g.display_width(), None);
     // Height derivation: 100 - 10 - 10 = 80 -> still valid.
     assert_eq!(g.display_height(), Some(80));
+}
+
+// ── the shared `CodecParameters::geometry` record ──────────────────────
+
+/// The parameters of a one-track file whose `Video` master is
+/// `width` × `height` followed by `video_body`.
+fn stream_params(width: u64, height: u64, video_body: &[Vec<u8>]) -> CodecParameters {
+    let t = video_track_with_size(1, 0xAB, width, height, &video_body.concat());
+    let bytes = assemble(&elem_master(ids::TRACK_ENTRY, &t));
+    let rs: Box<dyn ReadSeek> = Box::new(Cursor::new(bytes));
+    let dmx =
+        oxideav_mkv::demux::open_typed(rs, &oxideav_core::NullCodecResolver).expect("demux open");
+    dmx.streams()[0].params.clone()
+}
+
+fn roll(degrees: f64) -> Vec<u8> {
+    let pose = elem_float_be_f64(ids::PROJECTION_POSE_ROLL, degrees);
+    elem_master(ids::PROJECTION, &pose)
+}
+
+#[test]
+fn shared_record_is_empty_for_an_ordinary_track() {
+    let p = stream_params(1280, 720, &[]);
+    assert!(p.geometry.is_unspecified(), "{:?}", p.geometry);
+}
+
+#[test]
+fn shared_record_carries_the_pixel_aspect() {
+    let display = |w: u64, h: u64, unit: u64| {
+        let v = [
+            elem_uint(ids::DISPLAY_WIDTH, w),
+            elem_uint(ids::DISPLAY_HEIGHT, h),
+            elem_uint(ids::DISPLAY_UNIT, unit),
+        ];
+        stream_params(720, 576, &v)
+    };
+    // Anamorphic PAL: 1024x576 pixels, or 16:9 as a ratio.
+    for p in [display(1024, 576, 0), display(16, 9, 3)] {
+        assert_eq!(p.geometry.pixel_aspect, Some(Rational::new(64, 45)));
+        assert_eq!(p.display_size(), Some((1024, 576)));
+    }
+    // One size alone: the other is the picture's own.
+    let p = stream_params(720, 576, &[elem_uint(ids::DISPLAY_WIDTH, 1024)]);
+    assert_eq!(p.geometry.pixel_aspect, Some(Rational::new(64, 45)));
+    // A size in an unknown unit says nothing about shape.
+    assert_eq!(display(1024, 576, 4).geometry.pixel_aspect, None);
+}
+
+#[test]
+fn shared_record_carries_the_crop() {
+    // 1920x1080 stored, pillarboxed by 240 columns a side.
+    let v = [
+        elem_uint(ids::PIXEL_CROP_LEFT, 240),
+        elem_uint(ids::PIXEL_CROP_RIGHT, 240),
+        elem_uint(ids::DISPLAY_WIDTH, 1440),
+        elem_uint(ids::DISPLAY_HEIGHT, 1080),
+    ];
+    let p = stream_params(1920, 1080, &v);
+    let rect = p.geometry.clean_aperture.unwrap().rect_in(1920, 1080);
+    assert_eq!(rect.unwrap().to_integer(), Some((240, 0, 1440, 1080)));
+    assert_eq!(p.geometry.pixel_aspect, Some(Rational::new(1, 1)));
+    assert_eq!(p.display_size(), Some((1440, 1080)));
+    // A crop wider than the picture is no crop.
+    let v = [
+        elem_uint(ids::PIXEL_CROP_LEFT, 60),
+        elem_uint(ids::PIXEL_CROP_RIGHT, 60),
+    ];
+    assert!(stream_params(100, 100, &v).geometry.is_unspecified());
+}
+
+/// §5.1.4.1.28.46: the roll is counter-clockwise, so the picture of a
+/// phone held upright, shown turned clockwise, carries -90 (what
+/// ffmpeg writes when it copies such a clip into Matroska).
+#[test]
+fn shared_record_carries_the_rotation() {
+    for (degrees, clockwise) in [(-90.0, 90), (90.0, 270), (180.0, 180), (270.0, 90)] {
+        let p = stream_params(1920, 1080, &[roll(degrees)]);
+        let turn = p.geometry.orientation().expect("a quarter turn");
+        assert_eq!((turn.degrees_cw(), turn.is_mirrored()), (clockwise, false));
+    }
+    assert!(
+        stream_params(64, 64, &[roll(0.0)])
+            .geometry
+            .is_unspecified()
+    );
+    assert!(
+        stream_params(64, 64, &[roll(f64::NAN)])
+            .geometry
+            .is_unspecified()
+    );
+    // Any other angle is a rotation the renderer may still honour.
+    let p = stream_params(64, 64, &[roll(-30.0)]);
+    let m = p.geometry.display_matrix.unwrap();
+    assert!((m.rotation_degrees_cw() - 30.0).abs() < 0.01);
+    // A pose out of the picture's plane, or a spherical one, is not a
+    // rotation of the flat picture.
+    let tilted = [
+        elem_float_be_f64(ids::PROJECTION_POSE_ROLL, 90.0),
+        elem_float_be_f64(ids::PROJECTION_POSE_PITCH, 10.0),
+    ];
+    let p = stream_params(64, 64, &[elem_master(ids::PROJECTION, &tilted.concat())]);
+    assert_eq!(p.geometry.display_matrix, None);
+}
+
+#[test]
+fn shared_record_carries_the_field_order() {
+    let order = |flag: u64, order: u64| {
+        let v = [
+            elem_uint(ids::FLAG_INTERLACED, flag),
+            elem_uint(ids::FIELD_ORDER, order),
+        ];
+        stream_params(720, 576, &v).geometry.field_order
+    };
+    assert_eq!(order(2, 1), FieldOrder::Progressive);
+    assert_eq!(order(1, 1), FieldOrder::TopFirst);
+    assert_eq!(order(1, 6), FieldOrder::BottomFirst);
+    assert_eq!(order(1, 2), FieldOrder::Interlaced);
+    // Table 4: interleaved, the top field's line stored first in both.
+    assert_eq!(order(1, 9), FieldOrder::TopFirst);
+    assert_eq!(order(1, 14), FieldOrder::BottomDisplayedTopStored);
+    assert_eq!(order(0, 1), FieldOrder::Unspecified);
 }

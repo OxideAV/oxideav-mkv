@@ -5,6 +5,7 @@
 //! time, extracting frames from `SimpleBlock` and `BlockGroup → Block`
 //! elements (lacing-aware).
 
+mod geometry;
 mod video_config;
 
 use std::io::{Read, Seek, SeekFrom};
@@ -793,6 +794,9 @@ fn open_typed_impl(
                 params.width = Some(w);
                 params.height = Some(h);
             }
+            // Crop, display size, interlacing and rotation: relative to
+            // the size settled just above.
+            params.geometry = geometry::video_geometry(t, params.width, params.height);
         }
         // RFC 9559 §5.1.4.1.19 / §5.1.4.1.20: surface the per-track language
         // when the file carried one. `LanguageBCP47` supersedes `Language`
@@ -13706,6 +13710,7 @@ impl MkvDemuxer {
                 params.height,
                 params.sample_rate,
                 params.channels,
+                params.geometry,
                 params.extradata.clone(),
             );
             let stripped = strip_compat_header(&t.codec_id_string, &t.codec_private);
@@ -13723,6 +13728,7 @@ impl MkvDemuxer {
                     params.width = Some(w);
                     params.height = Some(h);
                 }
+                params.geometry = geometry::video_geometry(t, params.width, params.height);
                 if let Some(dd) = t.timing_raw.default_duration {
                     params.frame_rate = video_config::frame_rate_from_default_duration(dd);
                 }
@@ -13737,6 +13743,7 @@ impl MkvDemuxer {
                     params.height,
                     params.sample_rate,
                     params.channels,
+                    params.geometry,
                     params.extradata.clone(),
                 );
         }
