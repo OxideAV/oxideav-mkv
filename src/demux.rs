@@ -853,7 +853,10 @@ fn open_typed_impl(
     // is not to be presented, `SeekPreRoll` how much has to be decoded
     // after a seek before output is valid. Only values the file states
     // (and that are not zero) are listed.
-    for (t, stream) in tracks.iter().zip(streams.iter()) {
+    //
+    // The priming is also the typed `params.gapless` record, the form
+    // every container states it in.
+    for (t, stream) in tracks.iter().zip(streams.iter_mut()) {
         let idx = stream.index;
         if let Some(delay) = t.codec_timing_raw.0.filter(|&d| d > 0) {
             metadata.push((format!("track:{idx}:codec_delay_ns"), delay.to_string()));
@@ -864,6 +867,9 @@ fn open_typed_impl(
                 .map(|r| ns_to_samples(delay, r))
             {
                 metadata.push((format!("track:{idx}:priming_samples"), samples.to_string()));
+                if stream.params.media_type == MediaType::Audio {
+                    stream.params.gapless.priming = u32::try_from(samples).ok();
+                }
             }
         }
         if let Some(pre_roll) = t.codec_timing_raw.1.filter(|&d| d > 0) {

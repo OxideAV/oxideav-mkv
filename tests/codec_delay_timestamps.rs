@@ -9,8 +9,8 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use oxideav_core::{
-    CodecId, CodecParameters, Demuxer, Muxer, NullCodecResolver, Packet, ReadSeek, SampleFormat,
-    StreamInfo, TimeBase,
+    CodecId, CodecParameters, Demuxer, GaplessInfo, Muxer, NullCodecResolver, Packet, ReadSeek,
+    SampleFormat, StreamInfo, TimeBase,
 };
 use oxideav_mkv::demux::{MkvDemuxer, open_typed};
 use oxideav_mkv::mux::{MkvMuxer, MkvTrackCodecTiming};
@@ -186,4 +186,14 @@ fn a_remux_keeps_every_timestamp() {
         second.push((p.stream_index, p.pts, p.data.clone()));
     }
     assert_eq!(first, second);
+}
+
+/// The same delay as a sample count, in the record every container
+/// fills: 6.5 ms at 48 kHz.
+#[test]
+fn codec_delay_is_the_stream_priming() {
+    let dmx = open(build(false));
+    let gapless = |i: usize| dmx.streams()[i].params.gapless;
+    assert_eq!(gapless(0), GaplessInfo::new().with_priming(312));
+    assert!(gapless(1).is_unspecified());
 }
