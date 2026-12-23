@@ -1353,6 +1353,7 @@ fn open_typed_impl(
         max_end_out: 0,
         stream_params_generation: 0,
         incomplete_tail: None,
+        cut_reported: false,
         cluster_map: std::collections::BTreeMap::new(),
         walk_cluster: None,
         walk_log: Vec::new(),
@@ -9983,6 +9984,9 @@ pub struct MkvDemuxer {
     /// Offset of the unfinished element the last `next_packet` stopped
     /// in front of — see [`MkvDemuxer::incomplete_tail`].
     incomplete_tail: Option<u64>,
+    /// `next_packet` has reported that the input stops short of the
+    /// Segment's stated end; cleared by a seek.
+    cut_reported: bool,
     /// Clusters of the first Segment met so far — by the Cues-less
     /// seek's probes and by the packet walk — keyed by (Timestamp,
     /// offset of the Element ID), each with the key of the Cluster that
@@ -10174,6 +10178,15 @@ impl Demuxer for MkvDemuxer {
         &self.streams
     }
 
+    /// The next packet, or [`Error::Eof`] at the end of the Segment.
+    ///
+    /// When the input stops before the end its Segment states (a
+    /// partial download, a copy cut off), every whole Block comes
+    /// first, then one [`Error::Io`] of kind
+    /// [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof). A file of
+    /// unknown size (a live capture) states no end: wherever it stops
+    /// is its end, and [`MkvDemuxer::incomplete_tail`] says whether an
+    /// element was left unfinished there.
     fn next_packet(&mut self) -> Result<Packet> {
         loop {
             if let Some(q) = self.out_queue.pop_front() {
@@ -10192,6 +10205,9 @@ impl Demuxer for MkvDemuxer {
                     packet.dts = packet.dts.map(|t| t.saturating_sub(delay));
                 }
                 return Ok(packet);
+            }
+            if self.cut_reported {
+                return Err(Error::Eof);
             }
             let before = self
                 .input
@@ -10218,6 +10234,22 @@ impl Demuxer for MkvDemuxer {
                             self.input.seek(SeekFrom::Start(before))?;
                             self.incomplete_tail = Some(before);
                             return Err(Error::Eof);
+                        }
+                        // A Segment of a stated size that the input
+                        // does not hold was cut: an I/O error of its
+                        // own kind tells it from the end of a whole
+                        // file. Nothing after it can be read, least of
+                        // all what is left of the half element.
+                        if is_short_read(&e) {
+                            self.cut_reported = true;
+                            return Err(Error::Io(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                format!(
+                                    "MKV: the file ends inside the element at offset {before}; \
+                                     its Segment runs to {}",
+                                    self.segment_data_end
+                                ),
+                            )));
                         }
                         return Err(e);
                     }
@@ -10259,6 +10291,7 @@ impl Demuxer for MkvDemuxer {
     }
 
     fn seek_to(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
+        self.cut_reported = false;
         // Targets and landings are packet timestamps: §11.2 puts them
         // `CodecDelay` before the Block timestamps the index speaks in.
         let delay = self.codec_delay_of(stream_index);
