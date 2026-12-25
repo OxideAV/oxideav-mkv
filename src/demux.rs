@@ -10240,7 +10240,12 @@ impl Demuxer for MkvDemuxer {
                         // own kind tells it from the end of a whole
                         // file. Nothing after it can be read, least of
                         // all what is left of the half element.
-                        if is_short_read(&e) {
+                        //
+                        // A Block whose stated size overruns its parent
+                        // raises the same kind of error in a file that
+                        // is all there; that one is damage, not a cut,
+                        // and is reported as it always was.
+                        if is_short_read(&e) && !self.input.has_bytes_to(self.segment_data_end)? {
                             self.cut_reported = true;
                             return Err(Error::Io(std::io::Error::new(
                                 std::io::ErrorKind::UnexpectedEof,
