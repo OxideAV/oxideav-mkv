@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.14](https://github.com/OxideAV/oxideav-mkv/compare/v0.0.13...v0.0.14) - 2026-12-26
+
+### Fixed
+
+- fixup for #15: drop needless as_slice().to_vec() the newer clippy rejects
+- fixup for #15: only an input shorter than its Segment is reported as cut
+
+### Other
+
+- reading stops where a cut file stops
+- CodecDelay is stated in the stream parameters
+- video streams state their geometry
+
 ### Fixed
 
 - `CodecParameters::geometry` filled from the crop, display size, interlacing and projection roll elements
