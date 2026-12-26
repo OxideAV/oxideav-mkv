@@ -509,3 +509,42 @@ fn resilient_seek_steps_over_unknown_size_cluster() {
     assert_eq!(landed, 1000);
     assert_eq!(drain(&mut dmx), vec![(1000, 0x22), (2000, 0x33)]);
 }
+
+/// The strict reader (what the container registry opens) plays a cut
+/// file as far as it goes and then says it was cut: an I/O
+/// `UnexpectedEof`, not the `Error::Eof` of a file read to its end.
+#[test]
+fn a_cut_file_does_not_end_like_a_whole_one() {
+    let bytes = three_cluster_file();
+    // The packets up to the first error, that error, and the next.
+    let play = |bytes: &[u8]| {
+        let mut dmx = open_strict(bytes.to_vec()).expect("open");
+        let mut packets = Vec::new();
+        loop {
+            match dmx.next_packet() {
+                Ok(p) => packets.push((p.pts.unwrap(), p.data[0])),
+                Err(e) => return (packets, e, dmx.next_packet()),
+            }
+        }
+    };
+    let (whole, end, _) = play(&bytes);
+    assert_eq!(whole.len(), 3);
+    assert!(end.is_eof());
+
+    let first = nth_cluster_offset(&bytes, 0);
+    let mut counts = std::collections::BTreeSet::new();
+    // (Past the first Cluster's five header bytes: before that nothing
+    // opens, with the same kind of error.)
+    for cut in first + 5..bytes.len() {
+        let (packets, end, after) = play(&bytes[..cut]);
+        assert_eq!(packets[..], whole[..packets.len()], "cut {cut}");
+        assert!(
+            matches!(&end, Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof),
+            "cut {cut}: {end}"
+        );
+        // Said once: a caller that reads on comes to the end.
+        assert!(after.is_err_and(|e| e.is_eof()), "cut {cut}");
+        counts.insert(packets.len());
+    }
+    assert_eq!(counts, [0, 1, 2].into());
+}

@@ -307,13 +307,13 @@ fn audit_does_not_disturb_streaming_state() {
     let mut plain = open_strict(&built.bytes);
     let mut expected = Vec::new();
     while let Ok(p) = plain.next_packet() {
-        expected.push((p.pts, p.data.as_slice().to_vec()));
+        expected.push((p.pts, p.data));
     }
     let mut dmx = open_strict(&built.bytes);
     assert_eq!(dmx.audit_seek_head().expect("audit").findings_total(), 1);
     let mut got = Vec::new();
     while let Ok(p) = dmx.next_packet() {
-        got.push((p.pts, p.data.as_slice().to_vec()));
+        got.push((p.pts, p.data));
         let _ = dmx.audit_seek_head().expect("audit mid-stream");
     }
     assert_eq!(got, expected, "audit calls must not perturb the stream");

@@ -5,6 +5,7 @@
 //! time, extracting frames from `SimpleBlock` and `BlockGroup → Block`
 //! elements (lacing-aware).
 
+mod geometry;
 mod video_config;
 
 use std::io::{Read, Seek, SeekFrom};
@@ -793,6 +794,9 @@ fn open_typed_impl(
                 params.width = Some(w);
                 params.height = Some(h);
             }
+            // Crop, display size, interlacing and rotation: relative to
+            // the size settled just above.
+            params.geometry = geometry::video_geometry(t, params.width, params.height);
         }
         // RFC 9559 §5.1.4.1.19 / §5.1.4.1.20: surface the per-track language
         // when the file carried one. `LanguageBCP47` supersedes `Language`
@@ -849,7 +853,10 @@ fn open_typed_impl(
     // is not to be presented, `SeekPreRoll` how much has to be decoded
     // after a seek before output is valid. Only values the file states
     // (and that are not zero) are listed.
-    for (t, stream) in tracks.iter().zip(streams.iter()) {
+    //
+    // The priming is also the typed `params.gapless` record, the form
+    // every container states it in.
+    for (t, stream) in tracks.iter().zip(streams.iter_mut()) {
         let idx = stream.index;
         if let Some(delay) = t.codec_timing_raw.0.filter(|&d| d > 0) {
             metadata.push((format!("track:{idx}:codec_delay_ns"), delay.to_string()));
@@ -860,6 +867,9 @@ fn open_typed_impl(
                 .map(|r| ns_to_samples(delay, r))
             {
                 metadata.push((format!("track:{idx}:priming_samples"), samples.to_string()));
+                if stream.params.media_type == MediaType::Audio {
+                    stream.params.gapless.priming = u32::try_from(samples).ok();
+                }
             }
         }
         if let Some(pre_roll) = t.codec_timing_raw.1.filter(|&d| d > 0) {
@@ -1343,6 +1353,7 @@ fn open_typed_impl(
         max_end_out: 0,
         stream_params_generation: 0,
         incomplete_tail: None,
+        cut_reported: false,
         cluster_map: std::collections::BTreeMap::new(),
         walk_cluster: None,
         walk_log: Vec::new(),
@@ -9973,6 +9984,9 @@ pub struct MkvDemuxer {
     /// Offset of the unfinished element the last `next_packet` stopped
     /// in front of — see [`MkvDemuxer::incomplete_tail`].
     incomplete_tail: Option<u64>,
+    /// `next_packet` has reported that the input stops short of the
+    /// Segment's stated end; cleared by a seek.
+    cut_reported: bool,
     /// Clusters of the first Segment met so far — by the Cues-less
     /// seek's probes and by the packet walk — keyed by (Timestamp,
     /// offset of the Element ID), each with the key of the Cluster that
@@ -10164,6 +10178,15 @@ impl Demuxer for MkvDemuxer {
         &self.streams
     }
 
+    /// The next packet, or [`Error::Eof`] at the end of the Segment.
+    ///
+    /// When the input stops before the end its Segment states (a
+    /// partial download, a copy cut off), every whole Block comes
+    /// first, then one [`Error::Io`] of kind
+    /// [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof). A file of
+    /// unknown size (a live capture) states no end: wherever it stops
+    /// is its end, and [`MkvDemuxer::incomplete_tail`] says whether an
+    /// element was left unfinished there.
     fn next_packet(&mut self) -> Result<Packet> {
         loop {
             if let Some(q) = self.out_queue.pop_front() {
@@ -10182,6 +10205,9 @@ impl Demuxer for MkvDemuxer {
                     packet.dts = packet.dts.map(|t| t.saturating_sub(delay));
                 }
                 return Ok(packet);
+            }
+            if self.cut_reported {
+                return Err(Error::Eof);
             }
             let before = self
                 .input
@@ -10208,6 +10234,27 @@ impl Demuxer for MkvDemuxer {
                             self.input.seek(SeekFrom::Start(before))?;
                             self.incomplete_tail = Some(before);
                             return Err(Error::Eof);
+                        }
+                        // A Segment of a stated size that the input
+                        // does not hold was cut: an I/O error of its
+                        // own kind tells it from the end of a whole
+                        // file. Nothing after it can be read, least of
+                        // all what is left of the half element.
+                        //
+                        // A Block whose stated size overruns its parent
+                        // raises the same kind of error in a file that
+                        // is all there; that one is damage, not a cut,
+                        // and is reported as it always was.
+                        if is_short_read(&e) && !self.input.has_bytes_to(self.segment_data_end)? {
+                            self.cut_reported = true;
+                            return Err(Error::Io(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                format!(
+                                    "MKV: the file ends inside the element at offset {before}; \
+                                     its Segment runs to {}",
+                                    self.segment_data_end
+                                ),
+                            )));
                         }
                         return Err(e);
                     }
@@ -10249,6 +10296,7 @@ impl Demuxer for MkvDemuxer {
     }
 
     fn seek_to(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
+        self.cut_reported = false;
         // Targets and landings are packet timestamps: §11.2 puts them
         // `CodecDelay` before the Block timestamps the index speaks in.
         let delay = self.codec_delay_of(stream_index);
@@ -13706,6 +13754,7 @@ impl MkvDemuxer {
                 params.height,
                 params.sample_rate,
                 params.channels,
+                params.geometry,
                 params.extradata.clone(),
             );
             let stripped = strip_compat_header(&t.codec_id_string, &t.codec_private);
@@ -13723,6 +13772,7 @@ impl MkvDemuxer {
                     params.width = Some(w);
                     params.height = Some(h);
                 }
+                params.geometry = geometry::video_geometry(t, params.width, params.height);
                 if let Some(dd) = t.timing_raw.default_duration {
                     params.frame_rate = video_config::frame_rate_from_default_duration(dd);
                 }
@@ -13737,6 +13787,7 @@ impl MkvDemuxer {
                     params.height,
                     params.sample_rate,
                     params.channels,
+                    params.geometry,
                     params.extradata.clone(),
                 );
         }
