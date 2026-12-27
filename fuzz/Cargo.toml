@@ -21,7 +21,7 @@ cargo-fuzz = true
 # of steps, asserting nothing panics, aborts, or OOMs.
 [dependencies]
 libfuzzer-sys = "0.4"
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 
 [dependencies.oxideav-mkv]
 path = ".."
