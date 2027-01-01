@@ -4313,7 +4313,14 @@ impl MkvMuxer {
         if let Some(fourcc) = source.video_uncompressed_fourcc(n).and_then(|f| f.fourcc()) {
             let _ = self.set_video_uncompressed_fourcc(i, fourcc);
         }
-        if let Some(max) = source.max_block_addition_id(n) {
+        // WebM can carry alpha as BlockAddID 1 without declaring
+        // MaxBlockAdditionID. A Matroska copy must declare that ID
+        // before the first block. Keep larger explicit maxima intact.
+        let mut max = source.max_block_addition_id(n);
+        if !self.webm_strict && source.video_alpha_mode(n) == Some(AlphaMode::Present) {
+            max = Some(max.unwrap_or_default().max(1));
+        }
+        if let Some(max) = max {
             let _ = self.set_max_block_addition_id(i, max);
         }
         let mappings = source.block_addition_mappings(n);

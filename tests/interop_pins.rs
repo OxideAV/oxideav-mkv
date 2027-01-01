@@ -9,7 +9,7 @@ use oxideav_core::{
     CodecId, CodecParameters, CodecTag, Demuxer, Error, Muxer, NullCodecResolver, Packet, ReadSeek,
     StreamInfo, TimeBase,
 };
-use oxideav_mkv::demux::{MkvDemuxer, open_resilient_typed, open_typed};
+use oxideav_mkv::demux::{AlphaMode, MkvDemuxer, open_resilient_typed, open_typed};
 use oxideav_mkv::ebml::{VINT_UNKNOWN_SIZE, read_element_header, write_element_id, write_vint};
 use oxideav_mkv::ids;
 use oxideav_mkv::mux::{
@@ -635,6 +635,56 @@ fn a_typed_copy_keeps_headers_side_data_chapters_and_attachments() {
     assert_eq!(one.7, Some((6_500_000, 80_000_000)));
     assert_eq!(one.8, "mkv:A_EXAMPLE");
     assert_eq!(one, two);
+}
+
+#[test]
+fn copying_webm_alpha_supplies_the_required_matroska_maximum() {
+    for max in [None, Some(7)] {
+        let streams = [stream(0, video("vp9"))];
+        let sink = Sink::default();
+        let mut mux = if max.is_some() {
+            MkvMuxer::new_matroska(Box::new(sink.clone()), &streams)
+        } else {
+            MkvMuxer::new_webm(Box::new(sink.clone()), &streams)
+        }
+        .unwrap();
+        mux.set_video_alpha_mode(0, AlphaMode::Present).unwrap();
+        if let Some(limit) = max {
+            mux.set_max_block_addition_id(0, limit).unwrap();
+        }
+        mux.write_header().unwrap();
+        mux.write_packet_with_additions(
+            &packet(0, 0, Some(40), true, vec![1; 10]),
+            &[MkvBlockAddition::new(1, vec![2; 6])],
+        )
+        .unwrap();
+        mux.write_trailer().unwrap();
+        drop(mux);
+        let bytes = sink.bytes();
+        for webm in [false, true] {
+            let mut source = open(bytes.clone());
+            let sink = Sink::default();
+            let mut copy = if webm {
+                MkvMuxer::new_webm(Box::new(sink.clone()), &streams)
+            } else {
+                MkvMuxer::new_matroska(Box::new(sink.clone()), &streams)
+            }
+            .unwrap();
+            copy.copy_track_header(0, &source, 0).unwrap();
+            let expected = if webm { None } else { Some(max.unwrap_or(1)) };
+            assert_eq!(copy.max_block_addition_id(0), expected);
+            copy.write_header().unwrap();
+            let packet = source.next_packet().unwrap();
+            copy.write_packet_from(&packet, &source).unwrap();
+            copy.write_trailer().unwrap();
+            drop(copy);
+            let mut result = open(sink.bytes());
+            assert_eq!(result.video_alpha_mode(0), Some(AlphaMode::Present));
+            assert_eq!(result.max_block_addition_id(0), Some(expected.unwrap_or(0)));
+            assert_eq!(result.next_packet().unwrap().data, packet.data);
+            assert_eq!(result.block_additions()[0].data(), &[2; 6]);
+        }
+    }
 }
 
 #[test]
